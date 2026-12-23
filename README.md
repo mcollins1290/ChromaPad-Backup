@@ -148,15 +148,44 @@ background diagnostic/cache updates alone no longer fail the final comparison.
 
 ## NAS-side payload verification
 
-Backup now requires noninteractive root SSH access to `192.168.0.2` from the
-pad, with an already trusted host key. Preflight checks SSH, Python 3, the NAS
-filesystem tools and absence of a surviving NAS checksum mount before any
-image changes or printer stops. SSH failures stop the job; verification is
-never skipped or silently weakened.
+Backup requires noninteractive SSH access as the locked `chromapad-backup`
+account on `192.168.0.2`, with an already trusted host key. Its authorized key
+is restricted to the pad's source address and a forced command. It cannot
+request a shell, choose a program, forward connections or allocate a PTY. Sudo
+permits only the exact private-mount-namespace invocation of the fixed,
+root-owned checksum helper. Root SSH access is not required.
+
+On the NAS, check out this same revision and place the pad's public key in a
+one-line file, then install the boundary:
+
+```sh
+sudo ./nas/install-checksum-access.sh 192.168.0.7 /path/to/chromapad-key.pub
+```
+
+The installer is idempotent and manages only the dedicated account's key, the
+three fixed Python files under `/usr/local/libexec/chromapad-backup/`, and
+`/etc/sudoers.d/chromapad-backup-checksum`. The forced dispatcher exposes only
+the checksum probe/hash and the existing bounded plan/repack maintenance
+operations; it cannot select a path or execute supplied code. Review the
+effective sshd policy
+it prints: hardening that uses `AllowUsers` must permit
+`chromapad-backup@192.168.0.7`. The installer does not weaken or reload sshd.
+After installation, this read-only probe from the pad must pass:
+
+```sh
+printf '%s\n' '{"schema":1,"operation":"probe"}' | \
+  ssh -o BatchMode=yes -o StrictHostKeyChecking=yes chromapad-backup@192.168.0.2
+```
+
+Preflight checks this fixed helper, the NAS filesystem tools and the absence
+of a surviving NAS checksum mount before any image changes or printer stops.
+SSH failures stop the job; verification is never skipped or silently weakened.
 
 After capture, runtime refresh and the saved-filesystem check, the pad syncs
-and unmounts all image filesystems and detaches its loops. It then sends the
-pinned `nas_payload_hash.py` helper over SSH. In a private mount namespace,
+and unmounts all image filesystems and detaches its loops. It then sends one
+bounded JSON request to the installed helper. The helper rejects unknown
+fields, paths outside dpkg metadata, invalid geometry, malformed hashes and
+requests beyond the supported image limits. In a private mount namespace,
 the NAS checks the image identity, partition geometry and filesystem UUIDs,
 mounts the outer recovery filesystem read-only without journal replay,
 and hashes every byte of the saved payload with SHA-256. It also mounts the
@@ -165,9 +194,9 @@ pins taken from the paused source. It returns the result only after unmounting
 and detaching both loops, inner first. Packaging then resumes on the pad.
 The recovery format, pre-restore checksum and restored-byte readback are unchanged.
 
-The NAS requires `python3`, `unshare`, `losetup`, `blkid`, `mount` and `umount`.
-No helper installation on the NAS is needed. Its private mount and local lock
-isolate checksum jobs. The pad retains `nas-payload-hash.txt` and
+The NAS requires `python3`, `sudo`, `unshare`, `losetup`, `blkid`, `mount` and
+`umount`. Its fixed helper, private mount namespace and local lock isolate
+checksum jobs. The pad retains `nas-payload-hash.txt` and
 `payload-hash.json` in `backup-info`; `payload_sha256` includes SSH and remote
 cleanup time. An SSH timeout or cleanup failure fails the backup; inspect the
 NAS loop attachment before retrying if preflight reports it is still busy.

@@ -184,13 +184,12 @@ def hash_payload(path):
 
 
 def nas_operation(request, stage=None):
-    source = (c.LOCAL / 'nas_payload_hash.py').read_text()
-    script = 'REQUEST = ' + repr(request) + '\n' + source
+    request = {'schema': 1, **request}
     command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                '-o', 'StrictHostKeyChecking=yes', '-o', 'ServerAliveInterval=15',
-               '-o', 'ServerAliveCountMax=3', 'root@192.168.0.2',
-               'unshare', '--mount', '--propagation', 'private', 'python3', '-']
-    result = subprocess.run(command, input=script, text=True, capture_output=True, timeout=1800)
+               '-o', 'ServerAliveCountMax=3', 'chromapad-backup@192.168.0.2']
+    result = subprocess.run(command, input=json.dumps(request, separators=(',', ':')) + '\n',
+                            text=True, capture_output=True, timeout=1800)
     if stage is not None:
         (stage / 'reports/nas-payload-hash.txt').write_text(result.stdout + result.stderr)
     for line in result.stdout.splitlines():

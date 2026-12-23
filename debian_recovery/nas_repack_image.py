@@ -8,11 +8,43 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import nas_payload_hash as h
 
 CANDIDATE = h.IMAGE.with_name('.coprint-debian.rebuild.img')
 QUANTUM = 512 * 1024 ** 2
+BASE_KEYS = {'schema', 'operation', 'image_bytes', 'image_inode', 'start_sector', 'sectors',
+             'usb_disk_id', 'usb_root_uuid', 'root_uuid', 'raw_bytes',
+             'manifest_sha256', 'root_sha256'}
+
+
+def validate_request(request):
+    h.require(type(request) is dict and request.get('schema') == 1, 'Invalid recreation schema')
+    operation = request.get('operation')
+    expected = BASE_KEYS | ({'new_image_bytes'} if operation == 'repack' else set())
+    h.require(operation in ('plan', 'repack') and set(request) == expected, 'Invalid recreation fields')
+    for name in ('image_bytes', 'image_inode', 'start_sector', 'sectors', 'raw_bytes'):
+        h.require(type(request[name]) is int and request[name] > 0, 'Invalid numeric field: ' + name)
+    if operation == 'repack':
+        h.require(type(request['new_image_bytes']) is int and 1024 ** 3 <= request['new_image_bytes'] < request['image_bytes'],
+                  'Invalid replacement size')
+    h.require(request['image_bytes'] <= 128 * 1024 ** 3 and request['raw_bytes'] <= 128 * 1024 ** 3,
+              'Recreation size exceeds limit')
+    h.require(request['start_sector'] + request['sectors'] <= request['image_bytes'] // 512,
+              'Partition exceeds image')
+    h.require(type(request['usb_disk_id']) is str and len(request['usb_disk_id']) == 8
+              and all(c in '0123456789abcdef' for c in request['usb_disk_id']), 'Invalid disk ID')
+    for name in ('usb_root_uuid', 'root_uuid'):
+        try:
+            h.require(str(h.uuid.UUID(request[name])) == request[name], 'Invalid UUID: ' + name)
+        except (ValueError, TypeError, AttributeError):
+            raise RuntimeError('Invalid UUID: ' + name) from None
+    for name in ('manifest_sha256', 'root_sha256'):
+        digest = request[name]
+        h.require(type(digest) is str and len(digest) == 64
+                  and all(c in '0123456789abcdef' for c in digest), 'Invalid digest: ' + name)
+    return request
 
 
 def capacity(used):
@@ -60,6 +92,7 @@ def file_sha(path):
 
 def repack(request):
     h.require(os.geteuid() == 0, 'NAS recreation requires root')
+    request = validate_request(request)
     with h.LOCK.open('a') as lock:
         h.fcntl.flock(lock, h.fcntl.LOCK_EX | h.fcntl.LOCK_NB)
         before = h.image_identity(h.IMAGE, request)
@@ -136,4 +169,10 @@ if __name__ == '__main__':
         raise RuntimeError('NAS recreation interrupted by signal ' + str(number))
     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(number, interrupted)
-    print('REPACK_RESULT ' + json.dumps(repack(REQUEST)), flush=True)
+    raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
+    h.require(len(raw) <= 2 * 1024 * 1024, 'Request exceeds input limit')
+    try:
+        request = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise RuntimeError('Invalid JSON request') from None
+    print('REPACK_RESULT ' + json.dumps(repack(request)), flush=True)

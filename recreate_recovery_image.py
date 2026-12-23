@@ -13,19 +13,14 @@ import rolling_backup as controller
 
 
 def remote(rolling, request):
-    helper = (rolling.c.LOCAL / 'nas_payload_hash.py').read_text()
-    repacker = (rolling.c.LOCAL / 'nas_repack_image.py').read_text()
-    script = ('import sys,types\nmodule=types.ModuleType("nas_payload_hash")\n'
-              'sys.modules["nas_payload_hash"]=module\nexec(' + repr(helper) + ',module.__dict__)\n'
-              'REQUEST=' + repr(request) + '\n' + repacker)
+    request = {'schema': 1, **request}
     command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                '-o', 'StrictHostKeyChecking=yes', '-o', 'ServerAliveInterval=15',
-               '-o', 'ServerAliveCountMax=3', 'root@192.168.0.2',
-               'unshare', '--mount', '--propagation', 'private', 'python3', '-']
+               '-o', 'ServerAliveCountMax=3', 'chromapad-backup@192.168.0.2']
     with tempfile.NamedTemporaryFile(mode='w+', prefix='chromapad-repack-', suffix='.log', delete=False) as log:
         print('NAS recreation log: ' + log.name, flush=True)
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True)
-        process.communicate(script, timeout=7200)
+        process.communicate(json.dumps(request, separators=(',', ':')) + '\n', timeout=7200)
         log.seek(0)
         output = log.read()
     controller.require(process.returncode == 0, 'NAS recreation failed; inspect ' + log.name + '\n' + output[-2000:])
@@ -115,7 +110,10 @@ def main():
         owner = controller.IMAGE.stat()
         start, sectors = rolling.c.USB_PARTS[1]
         request = {'operation': 'plan', 'image_bytes': record['bytes'], 'image_inode': record['inode'],
-                   'start_sector': start, 'sectors': sectors, **record['geometry'],
+                   'start_sector': start, 'sectors': sectors,
+                   'usb_disk_id': record['geometry']['usb_disk_id'],
+                   'usb_root_uuid': record['geometry']['usb_root_uuid'],
+                   'root_uuid': record['geometry']['root_uuid'],
                    'raw_bytes': rolling.r.RAW_BYTES,
                    'manifest_sha256': record['result']['manifest_sha256'],
                    'root_sha256': record['result']['root_sha256']}

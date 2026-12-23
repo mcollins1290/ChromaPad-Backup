@@ -1,4 +1,4 @@
-"""Self-contained helper sent over SSH; mounts only the configured image read-only."""
+"""Fixed NAS helper: accept one bounded JSON request and inspect one fixed image."""
 import fcntl
 import hashlib
 import json
@@ -9,12 +9,47 @@ import signal
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
 
 IMAGE = Path('/media/raid1/coprint/coprint-debian.img')
 LOCK = Path('/run/lock/chromapad-payload-hash.lock')
+HASH_KEYS = {'schema', 'operation', 'image_bytes', 'image_inode', 'start_sector', 'sectors',
+             'usb_disk_id', 'usb_root_uuid', 'root_uuid', 'raw_bytes', 'package_metadata'}
+
+
+def validate_request(request):
+    """Reject extra capabilities and unbounded input before using privileged tools."""
+    require(type(request) is dict and request.get('schema') == 1, 'Invalid request schema')
+    operation = request.get('operation')
+    expected = {'schema', 'operation'} if operation == 'probe' else HASH_KEYS
+    require(operation in ('probe', 'hash') and set(request) == expected, 'Invalid request fields')
+    if operation == 'probe':
+        return request
+    for name in ('image_bytes', 'image_inode', 'start_sector', 'sectors', 'raw_bytes'):
+        require(type(request[name]) is int and request[name] > 0, 'Invalid numeric field: ' + name)
+    require(request['image_bytes'] <= 128 * 1024 ** 3 and request['raw_bytes'] <= 128 * 1024 ** 3,
+            'Request size exceeds limit')
+    require(request['start_sector'] + request['sectors'] <= request['image_bytes'] // 512,
+            'Partition exceeds image')
+    require(type(request['usb_disk_id']) is str and len(request['usb_disk_id']) == 8
+            and all(c in '0123456789abcdef' for c in request['usb_disk_id']), 'Invalid disk ID')
+    for name in ('usb_root_uuid', 'root_uuid'):
+        try:
+            require(str(uuid.UUID(request[name])) == request[name], 'Invalid UUID: ' + name)
+        except (ValueError, TypeError, AttributeError):
+            raise RuntimeError('Invalid UUID: ' + name) from None
+    metadata = request['package_metadata']
+    require(type(metadata) is dict and 1 <= len(metadata) <= 10000, 'Invalid package metadata')
+    for name, digest in metadata.items():
+        path = Path(name)
+        require(type(name) is str and not path.is_absolute() and '..' not in path.parts
+                and name.startswith('var/lib/dpkg/'), 'Invalid metadata path')
+        require(type(digest) is str and len(digest) == 64
+                and all(c in '0123456789abcdef' for c in digest), 'Invalid metadata digest')
+    return request
 
 
 def package_metadata(root):
@@ -167,6 +202,7 @@ def hash_image(request):
 
 def main(request):
     require(os.geteuid() == 0, 'NAS helper requires root')
+    request = validate_request(request)
     os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     for name in ('losetup', 'blkid', 'mount', 'umount', 'unshare'):
         require(shutil.which(name), 'Missing NAS tool: ' + name)
@@ -187,4 +223,10 @@ def main(request):
 
 
 if __name__ == '__main__':
-    main(REQUEST)
+    raw = sys.stdin.buffer.read(2 * 1024 * 1024 + 1)
+    require(len(raw) <= 2 * 1024 * 1024, 'Request exceeds input limit')
+    try:
+        request = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise RuntimeError('Invalid JSON request') from None
+    main(request)

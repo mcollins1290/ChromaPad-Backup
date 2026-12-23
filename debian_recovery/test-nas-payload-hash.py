@@ -8,6 +8,8 @@ import unittest
 import uuid
 from unittest.mock import patch
 import nas_payload_hash as nas
+import nas_repack_image as repack
+import nas_request
 import rolling_recovery as rolling
 
 
@@ -55,12 +57,14 @@ class NasHashTests(unittest.TestCase):
         def remote(args, **kwargs):
             nonlocal command
             command = args
-            self.assertIn('REQUEST =', kwargs['input'])
+            self.assertEqual(json.loads(kwargs['input']), {'schema': 1, 'operation': 'probe'})
             return subprocess.CompletedProcess([], 0, 'NAS_HASH_RESULT {"schema":1,"location":"NAS","ready":true}\n', '')
         with patch.object(rolling.subprocess, 'run', side_effect=remote):
             rolling.nas_preflight()
         self.assertIn('StrictHostKeyChecking=yes', command)
         self.assertIn('BatchMode=yes', command)
+        self.assertEqual(command[-1], 'chromapad-backup@192.168.0.2')
+        self.assertNotIn('python3', command)
 
     def test_preflight_rejects_surviving_remote_loop(self):
         with patch.object(nas, 'LOCK', self.stage / 'lock'), \
@@ -68,7 +72,51 @@ class NasHashTests(unittest.TestCase):
              patch.object(nas.shutil, 'which', return_value='/usr/bin/tool'), \
              patch.object(nas.signal, 'signal'), patch.object(nas, 'run', return_value='/dev/loop0'):
             with self.assertRaisesRegex(RuntimeError, 'already has loop'):
-                nas.main({'operation': 'probe'})
+                nas.main({'schema': 1, 'operation': 'probe'})
+
+    def test_fixed_helper_rejects_extra_capabilities_and_malformed_hash_requests(self):
+        valid = {'schema': 1, 'operation': 'hash', 'image_bytes': 1024 * 1024,
+                 'image_inode': 1, 'start_sector': 1, 'sectors': 1,
+                 'usb_disk_id': '1234abcd', 'usb_root_uuid': str(uuid.uuid4()),
+                 'root_uuid': str(uuid.uuid4()), 'raw_bytes': 4096,
+                 'package_metadata': {'var/lib/dpkg/status': 'a' * 64}}
+        self.assertEqual(nas.validate_request(valid), valid)
+        for changed in ({**valid, 'command': 'id'},
+                        {**valid, 'image_bytes': 0},
+                        {**valid, 'start_sector': 2048},
+                        {**valid, 'package_metadata': {'../../etc/shadow': 'a' * 64}},
+                        {'schema': 1, 'operation': 'unknown'}):
+            with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                nas.validate_request(changed)
+
+    def test_fixed_helper_bounds_recreation_requests(self):
+        valid = {'schema': 1, 'operation': 'plan', 'image_bytes': 4 * 1024 ** 3,
+                 'image_inode': 1, 'start_sector': 1050624, 'sectors': 4 * 1024 ** 3 // 512 - 1050624,
+                 'usb_disk_id': '1234abcd', 'usb_root_uuid': str(uuid.uuid4()),
+                 'root_uuid': str(uuid.uuid4()), 'raw_bytes': 2 * 1024 ** 3,
+                 'manifest_sha256': 'a' * 64, 'root_sha256': 'b' * 64}
+        self.assertEqual(repack.validate_request(valid), valid)
+        running = {**valid, 'operation': 'repack', 'new_image_bytes': 3 * 1024 ** 3}
+        self.assertEqual(repack.validate_request(running), running)
+        for changed in ({**valid, 'shell': '/bin/sh'},
+                        {**valid, 'manifest_sha256': 'bad'},
+                        {**running, 'new_image_bytes': valid['image_bytes']},
+                        {**valid, 'sectors': valid['image_bytes'] // 512}):
+            with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                repack.validate_request(changed)
+
+    def test_dispatcher_exposes_only_the_four_fixed_operations(self):
+        with patch.object(nas_request.checksum, 'main') as checksum:
+            nas_request.dispatch({'operation': 'probe'})
+            checksum.assert_called_once_with({'operation': 'probe'})
+        with patch.object(nas_request.recreation, 'repack', return_value={'cleanup_complete': True}) as recreation, \
+             patch('builtins.print') as output:
+            nas_request.dispatch({'operation': 'plan'})
+            recreation.assert_called_once_with({'operation': 'plan'})
+            self.assertIn('REPACK_RESULT ', output.call_args.args[0])
+        for request in ({'operation': 'shell'}, {'command': 'id'}, 'probe'):
+            with self.subTest(request=request), self.assertRaisesRegex(RuntimeError, 'Unknown NAS operation'):
+                nas_request.dispatch(request)
 
     def test_remote_rejects_changed_image_identity_and_geometry(self):
         header = bytearray(1024)

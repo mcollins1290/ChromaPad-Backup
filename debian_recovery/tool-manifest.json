@@ -35,14 +35,15 @@
     "test-workflow-control.py": "e8d3987ad1c60c74f5e68e0d7bd50ac63ef114dcc8191f88b148f6845569107b",
     "test_debian_backup.py": "b3f5eb5fd3f127efbc90208191bd574c8b0ed6c8ab14a7b6e3b2ec53eb7b8f06",
     "validate-recovery-image.py": "979ad3e7e07361f0be053c9efa92f459fb371da278e1d57322e8d8544a0d3623",
-    "rolling_recovery.py": "ee9015f4cd2b1947975bf3dbf6522f7a147b2786cde4e19533dbbbcc32744549",
+    "rolling_recovery.py": "bf6e1dcc39f5d0fc817bec5e064014609efe723b5b0e6a40e057d31c3416bc9c",
     "test-rolling-recovery.py": "7ac1814974879748cee778da87357873d9b68170365c6a3b3a154f9072bcf166",
     "test-rolling-filesystems.py": "d9aa53f2fb37153a05c89e57daf7826e010fbb275421674b51f6226c1b169a57",
-    "nas_payload_hash.py": "fe045cba7839a5faa8434d949d70431120c05f715c894e50d6eefeff12ffb918",
-    "test-nas-payload-hash.py": "1a389e693f4dc9760369a3369df4bf1d7abf742fd60e197c8554d52b8aa31d64",
+    "nas_payload_hash.py": "11fc75b7d499a488f087ba36ef3edb824ef63fe2a69e3cd8dd9fe79ef435108f",
+    "test-nas-payload-hash.py": "f5538b762553f4fe64b742fdc510f6a940b51d0ba629849585f6edc39d647dc1",
     "recovery_artifacts.py": "de1ccf6370bbd667fade322c30e9149d2b076c20c58c4eeb2e2d00924db269a3",
     "recovery_initramfs.py": "275de8fec32d3188e97177fd0bfffa6cbdcf4fa6e6aa0ee2cc6eb3e754c533f5",
     "test-recovery-artifacts.py": "2b4148dfd759655ed08c83353733f5a8d45d82bfa8d8a11da73c518f4c2ccc5a",
-    "nas_repack_image.py": "f9e0aefe938a8a9da9d57e9122aa58806519aaffafcd5d9dd1a6b4b5a82c2b23"
+    "nas_repack_image.py": "34062f58cf841250849c344d99f831c49843415f2e3a92671a558c9389e4c9a7",
+    "nas_request.py": "59e5eb072e3aefe085c06d4ecaa225d85864a92fc50b4e18a57483baba13a3a1"
   }
 }

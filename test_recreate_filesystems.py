@@ -40,8 +40,9 @@ def main():
       sha=repack.file_sha(payload)
       pin=repack.file_sha(bundle/'manifest.json')
      h.IMAGE=source;repack.CANDIDATE=stage/'candidate.img';h.LOCK=stage/'lock'
-     req={'operation':'plan','image_bytes':source.stat().st_size,'image_inode':source.stat().st_ino,'start_sector':1050624,
-     'sectors':c.USB_PARTS[1][1],**m,'root_sha256':sha,'manifest_sha256':pin,'raw_bytes':64*1024**2}
+     req={'schema':1,'operation':'plan','image_bytes':source.stat().st_size,'image_inode':source.stat().st_ino,'start_sector':1050624,
+     'sectors':c.USB_PARTS[1][1],'usb_disk_id':m['usb_disk_id'],'usb_root_uuid':m['usb_root_uuid'],
+     'root_uuid':m['root_uuid'],'root_sha256':sha,'manifest_sha256':pin,'raw_bytes':64*1024**2}
      plan=repack.repack(req);req.update(operation='repack',new_image_bytes=plan['image_bytes'])
      result=repack.repack(req);assert result['cleanup_complete'] and result['root_sha256']==sha
      assert source.exists() and source.stat().st_size==req['image_bytes']
