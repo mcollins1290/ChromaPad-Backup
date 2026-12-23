@@ -185,7 +185,7 @@ def hash_payload(path):
 
 def nas_operation(request, stage=None):
     request = {'schema': 1, **request}
-    command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+    command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                '-o', 'StrictHostKeyChecking=yes', '-o', 'ServerAliveInterval=15',
                '-o', 'ServerAliveCountMax=3', 'chromapad-backup@192.168.0.2']
     result = subprocess.run(command, input=json.dumps(request, separators=(',', ':')) + '\n',

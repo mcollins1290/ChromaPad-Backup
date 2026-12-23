@@ -14,7 +14,7 @@ import rolling_backup as controller
 
 def remote(rolling, request):
     request = {'schema': 1, **request}
-    command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+    command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                '-o', 'StrictHostKeyChecking=yes', '-o', 'ServerAliveInterval=15',
                '-o', 'ServerAliveCountMax=3', 'chromapad-backup@192.168.0.2']
     with tempfile.NamedTemporaryFile(mode='w+', prefix='chromapad-repack-', suffix='.log', delete=False) as log:

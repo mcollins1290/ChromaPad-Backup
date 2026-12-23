@@ -35,7 +35,7 @@
     "test-workflow-control.py": "e8d3987ad1c60c74f5e68e0d7bd50ac63ef114dcc8191f88b148f6845569107b",
     "test_debian_backup.py": "b3f5eb5fd3f127efbc90208191bd574c8b0ed6c8ab14a7b6e3b2ec53eb7b8f06",
     "validate-recovery-image.py": "979ad3e7e07361f0be053c9efa92f459fb371da278e1d57322e8d8544a0d3623",
-    "rolling_recovery.py": "bf6e1dcc39f5d0fc817bec5e064014609efe723b5b0e6a40e057d31c3416bc9c",
+    "rolling_recovery.py": "89e9cf5268488215351c0aac0fb2777a8d1f40f72bc2d49ac40af1c2abd5b0b3",
     "test-rolling-recovery.py": "c91ffe558e5519f2d324c2130113f34e0d589ce780ab29777c92400afd976147",
     "test-rolling-filesystems.py": "d9aa53f2fb37153a05c89e57daf7826e010fbb275421674b51f6226c1b169a57",
     "nas_payload_hash.py": "11fc75b7d499a488f087ba36ef3edb824ef63fe2a69e3cd8dd9fe79ef435108f",
