@@ -85,6 +85,16 @@ payloads and the new raw sparse payload. No backup schedule is installed.
 The older generation builder remains available for history/rollback, but the
 rolling command does not use `coprint_2_debian` or retain its old build products.
 
+The pad boots a versioned U-Boot payload from the eMMC FAT partition rather
+than `/boot/vmlinuz-*` directly. Install
+`debian_recovery/chromapad-emmc-kernel-postinst` as
+`/etc/kernel/postinst.d/zz-chromapad-emmc-boot`. After the normal DKMS and
+initramfs hooks finish, it uses the guarded eMMC publisher to stage, validate,
+hash-check and atomically activate the matching kernel payload. It does nothing
+when that kernel is already recorded. The publisher retains the previous boot
+entry and generation for rollback; successful boots should be confirmed before
+removing older inactive generations.
+
 For source development, run `python3 tests/run_unit_tests.py` on Linux with
 Python 3, Pillow, rsync and DejaVu Sans installed. This runs the unit suites
 using temporary files and mocked device/service operations. It does not start
