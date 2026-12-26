@@ -1,8 +1,10 @@
+import contextlib
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+import unittest.mock
 from unittest.mock import patch
 import rolling_backup as p
 import recreate_recovery_image as recreate
@@ -123,6 +125,65 @@ class RollingOwnershipTests(unittest.TestCase):
         self.assertTrue(p.needs_content_check({'state':'UPDATING'}))
         self.assertTrue(p.needs_content_check({'state':'READY','needs_source_checksum':True}))
         self.assertFalse(p.needs_content_check({'state':'READY'}))
+        self.assertTrue(p.needs_content_check({'state':'CANCELLED'}))
+        self.assertTrue(p.needs_content_check({'state':'CANCELLED','needs_source_checksum':True}))
+        self.assertFalse(p.needs_content_check({'state':'CANCELLED','needs_source_checksum':False}))
+
+    def interrupted_run(self, exc, previous='READY', attached='', kernel='', cleanup=None, resize=None):
+        """Drive run() with a faked builder and return the resulting state record."""
+        class Interrupted(RuntimeError):
+            pass
+        if exc == 'cancel':
+            exc = Interrupted('Build interrupted by signal 15')
+        record = self.owned()
+        record.update(state=previous, initialized=True, geometry={})
+        (self.root/'coprint.img').symlink_to(self.image.name)
+        def run(*args):
+            return attached if args[0] == 'losetup' else kernel
+        rolling = types.SimpleNamespace(
+            c=types.SimpleNamespace(private=lambda: None, Interrupted=Interrupted, USB_BYTES=self.size),
+            b=types.SimpleNamespace(run=run, phase=lambda *a: None, record=lambda *a: None),
+            timed=lambda *a: contextlib.nullcontext(), check_filesystems=lambda *a, **k: None,
+            capture=unittest.mock.Mock(side_effect=exc))
+        plan = {'previous': p.anchor_identity(self.root)}
+        with patch.multiple(p, IMAGE=self.image, STATE=self.state, DEST=self.root,
+                            readiness=lambda r: (plan, record), kernel_checkpoint=lambda r: 'cursor',
+                            ensure_capacity=unittest.mock.Mock(side_effect=resize),
+                            cleanup_stage=unittest.mock.Mock(side_effect=cleanup),
+                            Path=lambda *a: self.root/'lock' if str(a[0]).startswith('/run/lock') else Path(*a)), \
+                patch.object(p.tempfile, 'mkdtemp', return_value=str(self.root/'stage')), \
+                patch('builtins.print'):
+            (self.root/'stage').mkdir()
+            with self.assertRaises(Exception):
+                p.run(rolling)
+        return json.loads(self.state.read_text())
+
+    def test_clean_cancel_does_not_force_a_content_check(self):
+        record = self.interrupted_run('cancel')
+        self.assertEqual((record['state'], record['needs_source_checksum']), ('CANCELLED', False))
+        self.assertFalse(p.needs_content_check(record))
+
+    def test_cancel_keeps_an_existing_content_check_requirement(self):
+        self.assertTrue(p.needs_content_check(self.interrupted_run('cancel', previous='FAILED')))
+
+    def test_cancel_with_kernel_storage_error_requires_content_check(self):
+        record = self.interrupted_run('cancel', kernel=json.dumps({'MESSAGE': 'loop0: lost async page write'}))
+        self.assertEqual((record['state'], record['needs_source_checksum']), ('FAILED', True))
+
+    def test_cancel_with_attached_image_requires_content_check(self):
+        self.assertTrue(p.needs_content_check(self.interrupted_run('cancel', attached='/dev/loop0')))
+
+    def test_cancel_with_failed_cleanup_requires_content_check(self):
+        record = self.interrupted_run('cancel', cleanup=RuntimeError('mounts remain'))
+        self.assertEqual((record['state'], record['needs_source_checksum']), ('FAILED', True))
+
+    def test_ordinary_failure_requires_content_check(self):
+        record = self.interrupted_run(RuntimeError('System file copy failed'))
+        self.assertEqual((record['state'], record['needs_source_checksum']), ('FAILED', True))
+
+    def test_stop_before_file_copies_begin_requires_content_check(self):
+        record = self.interrupted_run('cancel', resize=RuntimeError('stopped while resizing'))
+        self.assertEqual((record['state'], record['needs_source_checksum']), ('FAILED', True))
 
     def test_storage_errors_fail_even_when_copy_commands_succeeded(self):
         (self.root/'reports').mkdir()
