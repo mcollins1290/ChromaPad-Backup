@@ -177,7 +177,10 @@ def capacity_for_growth(used, free, source_growth):
 
 
 def needs_content_check(record):
-    return record is None or record.get('state') != 'READY' or record.get('needs_source_checksum', False)
+    if record is None or record.get('state') not in ('READY', 'CANCELLED'):
+        return True
+    # A cancelled run must have recorded explicitly that its writes were intact.
+    return record.get('needs_source_checksum', record['state'] == 'CANCELLED')
 
 
 def kernel_checkpoint(rolling):
@@ -186,7 +189,7 @@ def kernel_checkpoint(rolling):
     return json.loads(line)['__CURSOR']
 
 
-def check_kernel_storage(rolling, stage, cursor):
+def kernel_storage_errors(rolling, cursor):
     output = rolling.b.run('journalctl', '-k', '--after-cursor', cursor, '-o', 'json', '--no-pager')
     pattern = r'I/O error|lost async page write|critical space allocation error|failed to convert unwritten extents|EXT4-fs (?:error|warning)|EXT4-fs.*(?:Aborting journal|Remounting filesystem read-only)'
     errors = []
@@ -194,8 +197,34 @@ def check_kernel_storage(rolling, stage, cursor):
         message = str(json.loads(line).get('MESSAGE', ''))
         if re.search(pattern, message, re.IGNORECASE):
             errors.append(message)
+    return errors
+
+
+def check_kernel_storage(rolling, stage, cursor):
+    errors = kernel_storage_errors(rolling, cursor)
     rolling.b.record(stage/'reports/kernel-storage.json', {'status': 'FAIL' if errors else 'PASS', 'errors': errors})
     require(not errors, 'Kernel reported storage errors during backup: ' + '\n'.join(errors[:5]))
+
+
+def cancelled_cleanly(rolling, cursor, exc):
+    """True only when a requested stop left every completed file write intact.
+
+    rsync renames a file into place only once complete, so an interrupted copy is
+    safe to resume by size/mtime unless storage lost writes. Cleanup failures
+    replace the Interrupted exception and therefore never reach this as a cancel.
+    """
+    if not isinstance(exc, rolling.c.Interrupted):
+        return False
+    try:
+        require(not rolling.b.run('losetup', '-j', IMAGE), 'Rolling image is still attached')
+        with IMAGE.open('rb') as stream:
+            os.fsync(stream.fileno())
+        errors = kernel_storage_errors(rolling, cursor)
+        require(not errors, 'Kernel reported storage errors: ' + '\n'.join(errors[:5]))
+        return True
+    except Exception as problem:
+        print('Cancelled backup could not be confirmed intact: ' + str(problem), flush=True)
+        return False
 
 
 def ensure_capacity(rolling, stage, record, owner, source_used):
@@ -259,6 +288,7 @@ def run(rolling):
         save_state(record, owner)
         stage = Path(tempfile.mkdtemp(prefix='chromapad-rolling-', dir='/var/tmp'))
         (stage / 'reports').mkdir()
+        resumable = False
         try:
             m = {**record['geometry'], 'stage': str(stage),
                  'verify_source_contents': verify_contents,
@@ -279,6 +309,8 @@ def run(rolling):
                             rolling.check_filesystems(IMAGE, stage, repair=True)
                         with rolling.timed(stage, 'capacity_check_and_growth'):
                             ensure_capacity(rolling, stage, record, owner, source_used)
+                    # Formatting and resizing are finished; only file copies follow.
+                    resumable = True
                     with rolling.timed(stage, 'capture_total'):
                         rolling.capture(IMAGE, stage, m, printers.stopped_printers)
                     check_kernel_storage(rolling, stage, cursor)
@@ -310,9 +342,13 @@ def run(rolling):
             print(json.dumps(result, indent=2), flush=True)
             print('BACKUP_COMPLETE_PRINTERS_RESTORED', flush=True)
         except BaseException as exc:
-            record.update(state='FAILED', failed_utc=stamp(), error=str(exc), needs_source_checksum=True)
+            clean = resumable and cancelled_cleanly(rolling, cursor, exc)
+            # A cancel cannot discharge a content check that was already owed.
+            record.update(state='CANCELLED' if clean else 'FAILED', failed_utc=stamp(), error=str(exc),
+                          needs_source_checksum=verify_contents or not clean)
             save_state(record, owner)
-            print('Backup failed. The rolling image is not ready to use: ' + str(exc), flush=True)
+            print(('Backup cancelled' if clean else 'Backup failed')
+                  + '. The rolling image is not ready to use: ' + str(exc), flush=True)
             raise
 
 

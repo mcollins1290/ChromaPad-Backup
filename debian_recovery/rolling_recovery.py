@@ -231,6 +231,14 @@ def hash_payload_on_nas(image, stage, m):
     b.record(stage / 'reports/payload-hash.json', report)
     return report['sha256']
 
+# Development tools and translations that booting and restoring never use.
+RUNTIME_OMITTED = ('/usr/src/***', '/usr/share/doc/***', '/usr/share/man/***', '/var/cache/*',
+                   '/usr/lib/gcc/***', '/usr/libexec/gcc/***', '/usr/lib/arm-none-eabi/***',
+                   '/usr/lib/avr/***', '/usr/include/***', '/usr/share/nodejs/***',
+                   '/usr/local/lib/node_modules/***', '/opt/microsoft/***',
+                   '/usr/share/locale/***', '/usr/share/i18n/***')
+
+
 def runtime_copy(source, root, stage):
     # Keep the payload in place while refreshing the smaller recovery runtime.
     # The complete /home and /root contents remain in the saved root filesystem.
@@ -242,9 +250,7 @@ def runtime_copy(source, root, stage):
     # Sender-only hides let --delete remove these from older recovery runtimes.
     # Ordinary excludes would protect the stale copies on the receiver instead.
     # The saved root payload retains all of these files for physical restoration.
-    rules += ['--filter=H ' + path for path in
-              ('/usr/src/***', '/usr/share/doc/***', '/usr/share/man/***',
-               '/var/cache/*')]
+    rules += ['--filter=H ' + path for path in RUNTIME_OMITTED]
     with (stage / 'reports/runtime-copy.txt').open('w') as log:
         b.command('rsync', '-aHAXx', '--numeric-ids', '--delete', '--stats',
                   '--itemize-changes', *rules,
@@ -265,12 +271,15 @@ def copy_system(source, destination, log_path, checksum=False):
     b.require(result.returncode == 0, 'System file copy failed')
 
 
-def verify_system_copy(source, destination, stage, checksum=False):
-    """Allow one convergence copy, then require the same complete comparison."""
-    checks = ['--checksum'] if checksum else []
+def verify_system_copy(source, destination, stage):
+    """Allow one convergence copy, then require the same complete comparison.
+
+    This detects source changes during the copy, which alter size or mtime. A
+    preceding checksum copy already compared contents; do not read them all again.
+    """
     for attempt in range(2):
         comparison = b.comparison_result(b.run(
-            *b.RSYNC, *checks, '--dry-run', '--itemize-changes',
+            *b.RSYNC, '--dry-run', '--itemize-changes',
             str(source).rstrip('/') + '/', str(destination) + '/'))
         b.record(stage / 'reports/root-comparison.json', comparison)
         if not comparison['blocking']:
@@ -278,7 +287,7 @@ def verify_system_copy(source, destination, stage, checksum=False):
         if attempt == 0:
             b.record(stage / 'reports/root-comparison-before-retry.json', comparison)
             b.phase(stage, 'Source changed during copy; retrying once with the same verification')
-            copy_system(source, destination, stage / 'reports/rsync-retry.txt', checksum=checksum)
+            copy_system(source, destination, stage / 'reports/rsync-retry.txt')
     b.require(False, 'Source changed during the final copy after one retry')
 
 
@@ -321,8 +330,7 @@ def capture(image, stage, m, printer_context):
                             bootfat.mkdir()
                             b.command('rsync', '-rt', '--delete', '--modify-window=1', '/boot/emmc/', str(bootfat) + '/')
                         with timed(stage, 'root_comparison'):
-                            verify_system_copy(Path('/'), saved, stage,
-                                               checksum=m.get('verify_source_contents', False))
+                            verify_system_copy(Path('/'), saved, stage)
                         with timed(stage, 'boot_validation_and_inputs'):
                             b.require(not b.run('rsync', '-rcn', '--delete', '--itemize-changes', '/boot/emmc/', str(bootfat) + '/'), 'Boot copy differs')
                             boot = b.validate_boot(bootfat, saved)

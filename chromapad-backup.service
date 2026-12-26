@@ -6,6 +6,7 @@ RequiresMountsFor=/media/raid1/coprint
 
 [Service]
 Type=exec
+Environment=CHROMAPAD_BACKUP_TIMINGS=1
 ExecStart=/usr/bin/python3 -B /usr/local/lib/chromapad-backup-promoter/rolling_backup.py --run
 ExecStopPost=/usr/bin/python3 /usr/local/lib/chromapad-backup-promoter/printer_lifecycle.py
 Nice=10

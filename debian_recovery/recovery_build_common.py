@@ -21,8 +21,11 @@ def configure_layout(image_bytes):
 
 NATIVE=platform.machine() in ('aarch64','arm64')
 
+class Interrupted(RuntimeError):
+    """A requested stop, as distinct from a failed operation."""
+
 def install_signal_handlers():
-    def interrupted(signum,frame):raise RuntimeError('Build interrupted by signal '+str(signum))
+    def interrupted(signum,frame):raise Interrupted('Build interrupted by signal '+str(signum))
     for number in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):signal.signal(number,interrupted)
 
 def private():

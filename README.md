@@ -103,15 +103,15 @@ described in the [builder notes](debian_recovery/README.md).
 
 ## Backup phase timing
 
-Phase timing is disabled by default. To enable it for future service runs,
-use `sudo systemctl edit chromapad-backup.service` and add:
+The supplied service enables phase timing. To turn it off, use
+`sudo systemctl edit chromapad-backup.service` and add:
 
 ```ini
 [Service]
-Environment=CHROMAPAD_BACKUP_TIMINGS=1
+Environment=CHROMAPAD_BACKUP_TIMINGS=0
 ```
 
-Remove that setting to disable it again. Editing the service does not start a
+Remove that setting to enable it again. Editing the service does not start a
 backup. For a direct foreground invocation, set `CHROMAPAD_BACKUP_TIMINGS=1`
 in the worker process's environment. When disabled, phase timing emits no log
 lines or new timing report; an older exported report remains historical data.
@@ -142,8 +142,9 @@ the image file and its outer ext4 filesystem, and leaves the image FAILED
 until a complete backup succeeds. It retains migration diagnostics under
 `/var/tmp/chromapad-image-expansion-*`. It never writes a physical disk.
 
-Recovery refresh omits `/usr/src`, `/usr/share/doc`, `/usr/share/man` and
-contents of `/var/cache` from the recovery environment. Existing duplicates
+Recovery refresh omits documentation, compilers and their libraries, Node
+packages, PowerShell, translations and contents of `/var/cache` from the
+recovery environment (`RUNTIME_OMITTED` in `rolling_recovery.py`). Existing duplicates
 there are removed on the next successful refresh. The saved Debian payload
 still includes these paths, so restoration coverage is unchanged. Runtime
 copy reports now include rsync statistics and itemized changes. The first
@@ -225,10 +226,18 @@ stopped during it. No source paths or metadata checks were dropped. Boot
 checks, source identity checks, final sync, NAS payload hashing and restore
 verification are unchanged.
 
-Initial captures and retries after any failed/interrupted backup use rsync
-content checksums for both copying and comparison. A persistent
+Initial captures and retries after a failed backup use rsync content checksums
+for the copy. The comparison that follows checks size and timestamps, which
+detects source changes during the copy without reading everything again; it does
+not re-read newly written files from the NAS. A persistent
 `needs_source_checksum` flag clears only after the entire backup succeeds.
 Routine updates after a verified success retain size/mtime quick checks.
+
+To cancel a backup, run `sudo systemctl stop chromapad-backup.service`. The image
+is unusable until a later backup succeeds. If the image unmounted and flushed
+cleanly with no kernel storage errors, the state is `CANCELLED` and the next run
+keeps the quick check. Otherwise it is `FAILED` and needs content checksums. A
+content check that was already required stays required after cancelling.
 
 This distinction matters after storage exhaustion: a failed write can leave
 an allocated file full of zeros while its size and timestamp still match the
@@ -248,13 +257,12 @@ after failures; it is not a full source-content comparison on routine runs.
 
 If the final source comparison finds differences, the rolling capture makes
 one additional copy and repeats the complete comparison while applications
-remain paused. Both passes retain the original checksum setting. This handles
+remain paused. This handles
 files disappearing between scans, such as Codex SQLite WAL/SHM sidecars after
 a connection closes, without excluding database state or accepting differences.
 Continuing changes after that single retry still fail the backup. The first
 differences are retained in `root-comparison-before-retry.json`; the retry copy
 has its own `rsync-retry.txt`. Normal matching captures do not run another copy.
-Checksum recovery can take substantially longer if this retry is needed.
 
 During the 2026-10-28 post-restore investigation, 733 package database files
 were found filled with zeros in both the saved filesystem and restored pad.
@@ -310,7 +318,7 @@ initramfs hooks and package state. Re-created input timestamps alone do not
 invalidate a content-equivalent artifact.
 
 Artifacts occupy two fixed slots under the root-private disposable directory
-`/var/tmp/chromapad-recovery-artifacts`, excluded from the saved system. A cache
+`/var/cache/chromapad-recovery-artifacts`, excluded from the saved system. A cache
 hit verifies the artifact's SHA-256 and the copy used by the build. Missing,
 changed or corrupt entries rebuild normally. New artifacts are published only
 after image validation and the launcher smoke test succeed. Cache publication

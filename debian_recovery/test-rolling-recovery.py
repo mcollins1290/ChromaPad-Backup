@@ -82,11 +82,18 @@ class RuntimeRefreshTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(value)
             omitted = ('usr/src/kernel/Makefile', 'usr/share/doc/package/copyright',
-                       'usr/share/man/man1/tool.1', 'var/cache/apt/pkgcache.bin')
+                       'usr/share/man/man1/tool.1', 'var/cache/apt/pkgcache.bin',
+                       'usr/lib/gcc/aarch64-linux-gnu/14/cc1', 'usr/libexec/gcc/tool',
+                       'usr/lib/arm-none-eabi/newlib/libc.a', 'usr/lib/avr/lib/libc.a',
+                       'usr/include/stdio.h', 'usr/share/nodejs/npm/index.js',
+                       'usr/local/lib/node_modules/tool/index.js', 'opt/microsoft/powershell/7/pwsh',
+                       'usr/share/locale/fr/LC_MESSAGES/tool.mo', 'usr/share/i18n/locales/fr_FR')
             for name in omitted:
                 write(source, name, 'saved original')
                 write(root, name, 'old duplicate')
-            kept = ('usr/bin/python3', 'usr/lib/modules/kernel/module.ko',
+            kept = ('usr/bin/python3', 'usr/lib/aarch64-linux-gnu/libgcc_s.so.1',
+                    'usr/lib/python3/dist-packages/PIL/Image.py', 'opt/other/tool',
+                    'usr/lib/locale/C.utf8/LC_CTYPE', 'usr/lib/modules/kernel/module.ko',
                     'etc/printer.cfg', 'home/cp/.ssh/authorized_keys')
             for name in kept:
                 write(source, name, 'needed runtime input')
@@ -201,12 +208,8 @@ class RawPayloadTests(unittest.TestCase):
         rolling.copy_system(source, destination, self.root / 'copy.log', checksum=True)
         for suffix in ('-wal', '-shm'):
             (codex / ('state_5.sqlite' + suffix)).unlink()
-        # A same-size/mtime content difference must also be repaired on retry.
         saved = destination / 'root/.codex/state_5.sqlite'
-        before = saved.stat()
-        saved.write_bytes(b'X' * before.st_size)
-        os.utime(saved, ns=(before.st_atime_ns, before.st_mtime_ns))
-        rolling.verify_system_copy(source, destination, self.root, checksum=True)
+        rolling.verify_system_copy(source, destination, self.root)
         first = json.loads((self.root / 'reports/root-comparison-before-retry.json').read_text())
         self.assertTrue(any('state_5.sqlite-wal' in line for line in first['blocking']))
         self.assertEqual(json.loads((self.root / 'reports/root-comparison.json').read_text())['blocking'], [])
@@ -219,11 +222,15 @@ class RawPayloadTests(unittest.TestCase):
         with patch.object(rolling.b, 'run', return_value='>fc........ etc/test\n') as compare, \
                 patch.object(rolling, 'copy_system') as copy:
             with self.assertRaisesRegex(RuntimeError, 'after one retry'):
-                rolling.verify_system_copy(Path('/source'), Path('/saved'), self.root, checksum=True)
+                rolling.verify_system_copy(Path('/source'), Path('/saved'), self.root)
         self.assertEqual(compare.call_count, 2)
-        self.assertTrue(all('--checksum' in call.args for call in compare.call_args_list))
+        self.assertFalse(any('--checksum' in call.args for call in compare.call_args_list))
         copy.assert_called_once_with(Path('/source'), Path('/saved'),
-                                     self.root / 'reports/rsync-retry.txt', checksum=True)
+                                     self.root / 'reports/rsync-retry.txt')
+
+    def test_artifact_cache_is_outside_the_saved_system(self):
+        import recovery_artifacts
+        self.assertIn(str(recovery_artifacts.CACHE), rolling.b.EXCLUDES)
 
     def test_matching_copy_does_not_retry(self):
         (self.root / 'reports').mkdir()

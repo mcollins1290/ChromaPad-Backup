@@ -9,7 +9,9 @@ import stat
 import tempfile
 import time
 
-CACHE = Path('/var/tmp/chromapad-recovery-artifacts')
+# Not /var/tmp: systemd removes files there after 30 days, so infrequent backups
+# never reused the cache. RSYNC excludes this path from the saved system.
+CACHE = Path('/var/cache/chromapad-recovery-artifacts')
 KINDS = {'initramfs', 'runtime'}
 
 
