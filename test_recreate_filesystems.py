@@ -50,7 +50,8 @@ def main():
      record={'bytes':result['image_bytes'],'source_used_bytes':0}
      owner=repack.CANDIDATE.stat()
      with patch.object(controller,'IMAGE',repack.CANDIDATE),patch.object(controller,'DEST',stage),patch.object(controller,'save_state'):
-      controller.ensure_capacity(rolling,stage,record,owner,1024**3)
+      with c.usb_image(stage,image=repack.CANDIDATE) as (_,root):usage=shutil.disk_usage(root)
+      assert controller.ensure_capacity(rolling,record,owner,1024**3,usage.used,usage.free)
      assert record['bytes']>result['image_bytes']
      with c.usb_image(stage,image=repack.CANDIDATE) as (_,root):
       test=root/'fixture'

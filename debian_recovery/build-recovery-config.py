@@ -111,8 +111,3 @@ def configure(stage,m,image=None,rolling=False):
     b.record(stage/'reports/config-built.json',{'status':'PASS','manifest_sha256':pin,'build_id':m['build_id'],'physical_boot_tested':False})
     if not rolling:b.record(c.LOCAL/'recovery-release.json',{'stage':str(stage),'build_id':m['build_id'],'manifest_sha256':pin})
     print('Recovery image configured; offline validation and full restore rehearsal still required',flush=True)
-
-
-if __name__=='__main__':
-    c.private()
-    with c.project() as (stage,m):configure(stage,m)

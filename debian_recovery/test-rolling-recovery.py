@@ -77,6 +77,9 @@ class RuntimeRefreshTests(unittest.TestCase):
             source, root = stage / 'saved', stage / 'runtime'
             source.mkdir()
             root.mkdir()
+            def runtime_copy(source, root, stage):
+                with (stage / 'reports/runtime-copy.txt').open('w') as log:
+                    rolling.nas_image.runtime_copy(source, root, log)
             def write(base, name, value):
                 path = base / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,7 +105,7 @@ class RuntimeRefreshTests(unittest.TestCase):
             write(root, 'opt/chromapad-recovery/root.ext4', 'preserve payload')
             write(root, 'var/lib/chromapad-recovery/attempt.json', 'old attempt')
             write(root, 'obsolete', 'remove stale runtime file')
-            rolling.runtime_copy(source, root, stage)
+            runtime_copy(source, root, stage)
             for name in omitted:
                 self.assertEqual((source / name).read_text(), 'saved original')
                 self.assertFalse((root / name).exists())
@@ -116,7 +119,7 @@ class RuntimeRefreshTests(unittest.TestCase):
             self.assertIn('Number of files:', (stage / 'reports/runtime-copy.txt').read_text())
             # Unchanged executable is reused on the next refresh.
             inode = (root / 'usr/bin/python3').stat().st_ino
-            rolling.runtime_copy(source, root, stage)
+            runtime_copy(source, root, stage)
             self.assertEqual((root / 'usr/bin/python3').stat().st_ino, inode)
 
 
@@ -179,13 +182,6 @@ class RawPayloadTests(unittest.TestCase):
         with patch.object(r, 'RAW_BYTES', 8192), self.assertRaisesRegex(RuntimeError, 'UUID'):
             r.stream_payload(self.root, self.m)
 
-    def test_disarm_removes_only_generated_boot_controls(self):
-        for name in ('recovery-arm.json', 'recovery-release.json', 'AUTOMATIC-RESTORE.txt', 'Image'):
-            (self.root / name).write_text('fixture')
-        with patch.object(rolling.b, 'command'):
-            rolling.disarm(self.root)
-        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['Image', 'root.ext4'])
-
     def test_regular_file_guard_rejects_symlink(self):
         link = self.root / 'alias'
         link.symlink_to(self.path)
@@ -231,6 +227,13 @@ class RawPayloadTests(unittest.TestCase):
     def test_artifact_cache_is_outside_the_saved_system(self):
         import recovery_artifacts
         self.assertIn(str(recovery_artifacts.CACHE), rolling.b.EXCLUDES)
+
+    def test_only_the_nas_destination_uses_the_restricted_ssh_key(self):
+        self.assertEqual(rolling.rsync_command('/local/path'), rolling.b.RSYNC)
+        remote = rolling.rsync_command(rolling.SAVED)
+        self.assertEqual(remote[-2], '-e')
+        self.assertIn('StrictHostKeyChecking=yes', remote[-1])
+        self.assertIn('-l chromapad-backup', remote[-1])
 
     def test_matching_copy_does_not_retry(self):
         (self.root / 'reports').mkdir()

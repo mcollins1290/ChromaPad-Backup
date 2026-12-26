@@ -1,6 +1,6 @@
 import hashlib,json,os,signal,subprocess,sys,tempfile,unittest
 from pathlib import Path
-import chromapad_recovery_backup as workflow
+import recovery_build_common as workflow
 
 class WorkflowTests(unittest.TestCase):
     def test_changed_tool_refused(self):
