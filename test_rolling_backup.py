@@ -129,7 +129,7 @@ class RollingOwnershipTests(unittest.TestCase):
         self.assertTrue(p.needs_content_check({'state':'CANCELLED','needs_source_checksum':True}))
         self.assertFalse(p.needs_content_check({'state':'CANCELLED','needs_source_checksum':False}))
 
-    def interrupted_run(self, exc, previous='READY', attached='', kernel='', cleanup=None, resize=None):
+    def interrupted_run(self, exc, previous='READY', attached='', kernel='', cleanup=None, resize=None, release=None):
         """Drive run() with a faked builder and return the resulting state record."""
         class Interrupted(RuntimeError):
             pass
@@ -143,12 +143,13 @@ class RollingOwnershipTests(unittest.TestCase):
         rolling = types.SimpleNamespace(
             c=types.SimpleNamespace(private=lambda: None, Interrupted=Interrupted, USB_BYTES=self.size),
             b=types.SimpleNamespace(run=run, phase=lambda *a: None, record=lambda *a: None),
-            timed=lambda *a: contextlib.nullcontext(), check_filesystems=lambda *a, **k: None,
+            timed=lambda *a: contextlib.nullcontext(),
+            open_image=lambda *a: {'used': 1, 'free': 1}, release_image=unittest.mock.Mock(side_effect=release),
             capture=unittest.mock.Mock(side_effect=exc))
         plan = {'previous': p.anchor_identity(self.root)}
         with patch.multiple(p, IMAGE=self.image, STATE=self.state, DEST=self.root,
                             readiness=lambda r: (plan, record), kernel_checkpoint=lambda r: 'cursor',
-                            ensure_capacity=unittest.mock.Mock(side_effect=resize),
+                            ensure_capacity=unittest.mock.Mock(side_effect=resize, return_value=False),
                             cleanup_stage=unittest.mock.Mock(side_effect=cleanup),
                             Path=lambda *a: self.root/'lock' if str(a[0]).startswith('/run/lock') else Path(*a)), \
                 patch.object(p.tempfile, 'mkdtemp', return_value=str(self.root/'stage')), \
@@ -172,6 +173,10 @@ class RollingOwnershipTests(unittest.TestCase):
 
     def test_cancel_with_attached_image_requires_content_check(self):
         self.assertTrue(p.needs_content_check(self.interrupted_run('cancel', attached='/dev/loop0')))
+
+    def test_cancel_not_confirmed_by_the_nas_requires_content_check(self):
+        record = self.interrupted_run('cancel', release=RuntimeError('NAS operation release failed'))
+        self.assertEqual((record['state'], record['needs_source_checksum']), ('FAILED', True))
 
     def test_cancel_with_failed_cleanup_requires_content_check(self):
         record = self.interrupted_run('cancel', cleanup=RuntimeError('mounts remain'))

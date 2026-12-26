@@ -10,8 +10,8 @@ def main():
     root = Path(__file__).resolve().parents[1]
     suites = {
         root: (
-            'test_promote_backup.py', 'test_printer_lifecycle.py',
-            'test_launcher.py', 'test_rolling_backup.py',
+            'test_printer_lifecycle.py',
+            'test_launcher.py', 'test_rolling_backup.py', 'test_deploy.py',
         ),
         root / 'debian_recovery': (
             'test_debian_backup.py', 'test-recovery-engine.py',
