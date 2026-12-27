@@ -27,7 +27,8 @@ IDENTITY = {'image_bytes', 'image_inode', 'start_sector', 'sectors', 'usb_disk_i
 FIELDS = {'probe': set(), 'open': IDENTITY | {'thorough'}, 'seal': {'package_metadata'},
           'check': set(), 'release': set()}
 TOOLS = ('losetup', 'blkid', 'mount', 'umount', 'unshare', 'rsync', 'e2fsck', 'mkfs.ext4',
-         'fsck.vfat', 'fstrim', 'sync', 'journalctl')
+         'fsck.vfat', 'fstrim', 'sync')
+KMSG = '/dev/kmsg'
 STORAGE_ERRORS = (r'I/O error|lost async page write|critical space allocation error|'
                   r'failed to convert unwritten extents|EXT4-fs (?:error|warning)|'
                   r'EXT4-fs.*(?:Aborting journal|Remounting filesystem read-only)')
@@ -108,16 +109,42 @@ def save_session(session, state):
     os.replace(pending, SESSION)
 
 
-def kernel_cursor():
-    line = h.run('journalctl', '-k', '-n', '1', '-o', 'json', '--no-pager')
-    h.require(bool(line), 'NAS kernel journal is unavailable; cannot monitor storage errors')
-    return json.loads(line)['__CURSOR']
+def kernel_messages():
+    """Return (sequence, text) for every message still in the kernel's buffer."""
+    messages = []
+    descriptor = os.open(KMSG, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        while True:
+            try:
+                record = os.read(descriptor, 16384)
+            except BlockingIOError:
+                return messages
+            except BrokenPipeError:
+                continue  # Overwritten while reading; the next read continues.
+            header, _, text = record.decode(errors='replace').partition(';')
+            messages.append((int(header.split(',')[1]), text.split('\n', 1)[0]))
+    finally:
+        os.close(descriptor)
 
 
-def check_kernel(cursor):
-    output = h.run('journalctl', '-k', '--after-cursor', cursor, '-o', 'json', '--no-pager')
-    messages = [str(json.loads(line).get('MESSAGE', '')) for line in output.splitlines()]
-    errors = [text for text in messages if re.search(STORAGE_ERRORS, text, re.IGNORECASE)]
+def kernel_mark():
+    """Mark the start of monitoring in the kernel's own buffer.
+
+    The journal is not used: its size and age limits can drop kernel messages."""
+    mark = 'chromapad-backup monitoring ' + os.urandom(8).hex()
+    with open(KMSG, 'wb', buffering=0) as stream:
+        # Without the newline, the kernel withholds it until the next message.
+        stream.write(('<6>' + mark + '\n').encode())
+    found = [sequence for sequence, text in kernel_messages() if text == mark]
+    h.require(len(found) == 1, 'NAS kernel log is unavailable; cannot monitor storage errors')
+    return [found[0], mark]
+
+
+def check_kernel(mark):
+    messages = kernel_messages()
+    h.require(tuple(mark) in messages, 'NAS kernel messages were lost during the backup; cannot rule out storage errors')
+    errors = [text for sequence, text in messages
+              if sequence > mark[0] and re.search(STORAGE_ERRORS, text, re.IGNORECASE)]
     h.require(not errors, 'NAS kernel reported storage errors: ' + '\n'.join(errors[:5]))
 
 
@@ -223,7 +250,7 @@ def result(**values):
 def probe():
     with locked(wait=0):
         wait_detached()
-        kernel_cursor()
+        kernel_mark()
     return {'schema': 1, 'ready': True, 'location': 'NAS', 'image_operations': VERSION}
 
 
@@ -231,7 +258,7 @@ def open_image(request):
     session = {key: request[key] for key in IDENTITY}
     h.image_identity(h.IMAGE, session)
     wait_detached()
-    session['cursor'] = kernel_cursor()
+    session['kernel_mark'] = kernel_mark()
     # A cleanly unmounted filesystem needs only a journal check here. Both are
     # checked completely before the backup can succeed.
     force = ['-f'] if request['thorough'] else []
@@ -320,7 +347,7 @@ def seal(request):
         say('NAS: checksumming the saved filesystem')
         report = h.hash_file(payload, session)
         metadata = h.verify_package_metadata(payload, session, request['package_metadata'])
-    check_kernel(session['cursor'])
+    check_kernel(session['kernel_mark'])
     save_session(session, 'sealed')
     return result(**report, package_metadata_verified=True, package_metadata_files=len(metadata))
 
@@ -334,7 +361,7 @@ def check():
         command('fsck.vfat', '-n', loop)
     with attached(h.IMAGE, session['start_sector'], session['sectors']) as loop:
         command('e2fsck', '-f', '-n', loop)
-    check_kernel(session['cursor'])
+    check_kernel(session['kernel_mark'])
     SESSION.unlink()
     return result(filesystems_clean=True)
 
@@ -344,7 +371,7 @@ def release():
     session = load_session('open', 'sealed')
     h.image_identity(h.IMAGE, session)
     finish_writes()
-    check_kernel(session['cursor'])
+    check_kernel(session['kernel_mark'])
     report = result(released=True)
     SESSION.unlink()
     return report

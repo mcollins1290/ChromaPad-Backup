@@ -115,11 +115,25 @@ class NasHashTests(unittest.TestCase):
                 nas_image.seal({'package_metadata': {}})
 
     def test_nas_storage_errors_stop_the_backup(self):
-        message = json.dumps({'MESSAGE': 'EXT4-fs error (device loop3): bad block'})
-        with patch.object(nas, 'run', return_value=message), self.assertRaisesRegex(RuntimeError, 'storage errors'):
-            nas_image.check_kernel('cursor')
-        with patch.object(nas, 'run', return_value=json.dumps({'MESSAGE': 'usb connected'})):
-            nas_image.check_kernel('cursor')
+        bad = 'EXT4-fs error (device loop3): bad block'
+        mark = [5, 'chromapad-backup monitoring abc']
+        for messages, error in (([(4, bad), tuple(mark), (6, 'usb connected')], None),
+                                ([tuple(mark), (6, bad)], 'storage errors'),
+                                ([(6, 'usb connected')], 'messages were lost'),
+                                ([(5, 'reused after a restart')], 'messages were lost')):
+            with self.subTest(messages=messages), patch.object(nas_image, 'kernel_messages', return_value=messages):
+                if error:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        nas_image.check_kernel(mark)
+                else:
+                    nas_image.check_kernel(mark)
+
+    def test_unrecorded_kernel_marker_is_refused(self):
+        log = self.stage / 'kmsg'
+        log.touch()
+        with patch.object(nas_image, 'KMSG', str(log)), patch.object(nas_image, 'kernel_messages', return_value=[]), \
+                self.assertRaisesRegex(RuntimeError, 'kernel log is unavailable'):
+            nas_image.kernel_mark()
 
     def test_sparse_reading_returns_the_exact_bytes(self):
         block = 1024 ** 2

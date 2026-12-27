@@ -30,7 +30,7 @@ for name in nas_request.py nas_image.py nas_payload_hash.py nas_repack_image.py;
     [ -f "$SOURCE_DIR/$name" ] && [ ! -L "$SOURCE_DIR/$name" ] || { echo "NAS helper source is missing or unsafe: $name" >&2; exit 2; }
 done
 for program in /usr/bin/python3 /usr/bin/sudo /usr/bin/unshare /usr/sbin/losetup /usr/sbin/blkid /usr/bin/mount /usr/bin/umount /usr/sbin/visudo \
-    /usr/bin/rsync /usr/sbin/e2fsck /usr/sbin/mkfs.ext4 /usr/sbin/fsck.vfat /usr/sbin/fstrim /usr/bin/journalctl; do
+    /usr/bin/rsync /usr/sbin/e2fsck /usr/sbin/mkfs.ext4 /usr/sbin/fsck.vfat /usr/sbin/fstrim; do
     [ -x "$program" ] || { echo "Missing required program: $program" >&2; exit 1; }
 done
 
