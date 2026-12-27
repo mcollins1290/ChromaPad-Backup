@@ -1,5 +1,7 @@
+import errno
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -7,6 +9,7 @@ import tempfile
 import unittest
 import uuid
 from unittest.mock import patch
+import nas_image
 import nas_payload_hash as nas
 import nas_repack_image as repack
 import nas_request
@@ -28,27 +31,118 @@ class NasHashTests(unittest.TestCase):
                        'usb_root_uuid': self.m['usb_root_uuid'], 'sha256': 'a' * 64,
                        'package_metadata_verified': True, 'package_metadata_files': 1}
 
-    def test_pad_refuses_nas_hash_while_image_is_attached(self):
+    def test_pad_refuses_nas_work_while_image_is_attached(self):
         with patch.object(rolling.b, 'run', return_value='/dev/loop0'), patch.object(rolling, 'nas_operation') as call:
             with self.assertRaisesRegex(RuntimeError, 'Unmount'):
-                rolling.hash_payload_on_nas(self.image, self.stage, self.m)
+                rolling.seal_image(self.image, self.stage, self.m)
             call.assert_not_called()
 
-    def test_pad_validates_remote_identity_digest_and_cleanup(self):
+    def test_pad_validates_seal_identity_digest_cleanup_and_freshness(self):
+        good = {**self.report, 'image_mtime_ns': self.image.stat().st_mtime_ns}
         with patch.object(rolling.b, 'run', return_value=''), patch.object(rolling.c, 'USB_BYTES', 1024):
             for key, value in [('cleanup_complete', False), ('bytes', 1), ('root_uuid', 'wrong'),
-                               ('usb_root_uuid', 'wrong'), ('sha256', 'invalid'),
+                               ('usb_root_uuid', 'wrong'), ('sha256', 'invalid'), ('image_mtime_ns', 1),
                                ('package_metadata_verified', False), ('package_metadata_files', 0)]:
-                report = {**self.report, key: value}
-                with self.subTest(key=key), patch.object(rolling, 'nas_operation', return_value=report):
-                    with self.assertRaisesRegex(RuntimeError, 'does not match'):
-                        rolling.hash_payload_on_nas(self.image, self.stage, self.m)
-            with patch.object(rolling, 'nas_operation', return_value=self.report):
-                self.assertEqual(rolling.hash_payload_on_nas(self.image, self.stage, self.m), 'a' * 64)
-            self.assertEqual(json.loads((self.stage / 'reports/payload-hash.json').read_text()), self.report)
+                with self.subTest(key=key), patch.object(rolling, 'nas_operation', return_value={**good, key: value}):
+                    with self.assertRaises(RuntimeError):
+                        rolling.seal_image(self.image, self.stage, self.m)
+            with patch.object(rolling, 'nas_operation', return_value=good):
+                self.assertEqual(rolling.seal_image(self.image, self.stage, self.m), 'a' * 64)
+
+    def test_old_nas_helper_is_refused_before_any_work(self):
+        for report in ({'ready': True}, {'ready': True, 'image_operations': 99}):
+            with patch.object(rolling, 'nas_operation', return_value=report):
+                with self.assertRaisesRegex(RuntimeError, 'version differs'):
+                    rolling.nas_preflight()
+
+    def test_requests_are_bounded_and_cannot_add_fields(self):
+        opened = {'schema': 1, 'operation': 'open', 'image_bytes': 1024 ** 3, 'image_inode': 1,
+                  'start_sector': 1050624, 'sectors': 1000, 'usb_disk_id': '1234abcd',
+                  'usb_root_uuid': str(uuid.uuid4()), 'root_uuid': str(uuid.uuid4()),
+                  'raw_bytes': 4096, 'thorough': False}
+        seal = {'schema': 1, 'operation': 'seal', 'package_metadata': {'var/lib/dpkg/status': 'a' * 64}}
+        for request in (opened, seal, {'schema': 1, 'operation': 'check'}):
+            self.assertEqual(nas_image.validate_request(request), request)
+        for changed in ({**opened, 'command': 'id'}, {**opened, 'image_bytes': 0}, {**opened, 'thorough': 'yes'},
+                        {**opened, 'start_sector': 2048}, {**opened, 'sectors': 1024 ** 3},
+                        {**opened, 'usb_root_uuid': '../x'}, {**seal, 'path': '/etc'},
+                        {**seal, 'package_metadata': {'../../etc/shadow': 'a' * 64}},
+                        {'schema': 1, 'operation': 'unknown'}, {'schema': 1, 'operation': ['open']}, 'probe'):
+            with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                nas_image.validate_request(changed)
+
+    def test_dispatcher_exposes_only_fixed_operations(self):
+        with patch.object(nas_request.nas_image, 'main') as main, \
+                patch.object(nas_request.recreation, 'repack', return_value={}) as repacked, patch('builtins.print'):
+            for name in ('probe', 'open', 'seal', 'check', 'release'):
+                nas_request.dispatch({'operation': name})
+                main.assert_called_with({'operation': name})
+            nas_request.dispatch({'operation': 'plan'})
+            repacked.assert_called_once_with({'operation': 'plan'})
+            for request in ({'operation': 'shell'}, {'operation': ['open']}, {'command': 'id'}, 'probe'):
+                with self.subTest(request=request), self.assertRaisesRegex(RuntimeError, 'Unknown NAS operation'):
+                    nas_request.dispatch(request)
+        with patch.object(nas_request.checksum.os, 'geteuid', return_value=0):
+            with self.assertRaisesRegex(RuntimeError, 'argument'):
+                nas_request.main(['rsync', '/etc'])
+
+    def test_forced_command_runs_only_two_exact_commands(self):
+        script = (Path(__file__).resolve().parents[1] / 'nas/forced-command.sh').read_text()
+        line = next(x for x in script.splitlines() if x.startswith('run='))
+        path = self.stage / 'forced.sh'
+        path.write_text(script.replace(line, "run='echo RAN'"))
+        def run(command):
+            return subprocess.run(['sh', str(path)], env={**os.environ, 'SSH_ORIGINAL_COMMAND': command},
+                                  capture_output=True, text=True)
+        self.assertEqual(run('').stdout, 'RAN\n')
+        self.assertEqual(run('rsync --server --daemon .').stdout, 'RAN rsync\n')
+        for command in ('id', 'rsync --server --daemon . /etc', 'rsync --server --daemon --config=/tmp/x .',
+                        'rsync --server . /', 'rsync --server --daemon .; id', ' '):
+            with self.subTest(command=command):
+                self.assertEqual((run(command).returncode, run(command).stdout), (126, ''))
+
+    def test_image_symlinks_cannot_leave_the_mount(self):
+        (self.stage / 'var').symlink_to('/var')
+        with self.assertRaisesRegex(RuntimeError, 'Symlinked path'):
+            nas_image.inside(self.stage, 'var/lib/chromapad-recovery')
+
+    def test_sealing_requires_every_transfer_to_have_unmounted(self):
+        with patch.object(nas_image, 'SESSION', self.stage / 'run/session.json'):
+            with self.assertRaisesRegex(RuntimeError, 'No backup is open'):
+                nas_image.load_session('open')
+            nas_image.save_session({}, 'receiving')
+            with self.assertRaisesRegex(RuntimeError, 'receiving'):
+                nas_image.seal({'package_metadata': {}})
+
+    def test_nas_storage_errors_stop_the_backup(self):
+        message = json.dumps({'MESSAGE': 'EXT4-fs error (device loop3): bad block'})
+        with patch.object(nas, 'run', return_value=message), self.assertRaisesRegex(RuntimeError, 'storage errors'):
+            nas_image.check_kernel('cursor')
+        with patch.object(nas, 'run', return_value=json.dumps({'MESSAGE': 'usb connected'})):
+            nas_image.check_kernel('cursor')
+
+    def test_sparse_reading_returns_the_exact_bytes(self):
+        block = 1024 ** 2
+        for layout in ([0], [1], [0, 1, 7], [3, 9], []):
+            path = self.stage / 'sparse'
+            with path.open('wb') as stream:
+                stream.truncate(10 * block + 123)
+                for index in layout:
+                    stream.seek(index * block)
+                    stream.write(os.urandom(block))
+            with self.subTest(layout=layout), path.open('rb', buffering=0) as stream:
+                blocks = nas.read_ahead(nas.payload_blocks(stream, path.stat().st_size, 3 * 4096))
+                self.assertEqual(b''.join(blocks), path.read_bytes())
+
+    def test_read_failure_during_read_ahead_is_not_hidden(self):
+        def failing():
+            yield b'good'
+            raise OSError(errno.EIO, 'disk read failed')
+        with self.assertRaisesRegex(OSError, 'disk read failed'):
+            list(nas.read_ahead(failing()))
 
     def test_ssh_failure_or_missing_result_is_rejected(self):
-        for returncode, stdout in [(1, ''), (0, ''), (0, 'NAS_HASH_RESULT {}\n')]:
+        for returncode, stdout in [(1, ''), (0, ''), (0, 'NAS_RESULT {}\n')]:
             result = subprocess.CompletedProcess([], returncode, stdout, 'test diagnostic')
             with self.subTest(returncode=returncode, stdout=stdout), patch.object(rolling.subprocess, 'run', return_value=result):
                 with self.assertRaises(RuntimeError):
@@ -58,36 +152,14 @@ class NasHashTests(unittest.TestCase):
             nonlocal command
             command = args
             self.assertEqual(json.loads(kwargs['input']), {'schema': 1, 'operation': 'probe'})
-            return subprocess.CompletedProcess([], 0, 'NAS_HASH_RESULT {"schema":1,"location":"NAS","ready":true}\n', '')
+            return subprocess.CompletedProcess([], 0, 'NAS_RESULT {"schema":1,"location":"NAS","ready":true,"image_operations":1}\n', '')
         with patch.object(rolling.subprocess, 'run', side_effect=remote):
             rolling.nas_preflight()
         self.assertIn('StrictHostKeyChecking=yes', command)
         self.assertIn('BatchMode=yes', command)
-        self.assertEqual(command[-1], 'chromapad-backup@192.168.0.2')
+        self.assertEqual(command[-1], '192.168.0.2')
+        self.assertIn('chromapad-backup', command)
         self.assertNotIn('python3', command)
-
-    def test_preflight_rejects_surviving_remote_loop(self):
-        with patch.object(nas, 'LOCK', self.stage / 'lock'), \
-             patch.object(nas.os, 'geteuid', return_value=0), \
-             patch.object(nas.shutil, 'which', return_value='/usr/bin/tool'), \
-             patch.object(nas.signal, 'signal'), patch.object(nas, 'run', return_value='/dev/loop0'):
-            with self.assertRaisesRegex(RuntimeError, 'already has loop'):
-                nas.main({'schema': 1, 'operation': 'probe'})
-
-    def test_fixed_helper_rejects_extra_capabilities_and_malformed_hash_requests(self):
-        valid = {'schema': 1, 'operation': 'hash', 'image_bytes': 1024 * 1024,
-                 'image_inode': 1, 'start_sector': 1, 'sectors': 1,
-                 'usb_disk_id': '1234abcd', 'usb_root_uuid': str(uuid.uuid4()),
-                 'root_uuid': str(uuid.uuid4()), 'raw_bytes': 4096,
-                 'package_metadata': {'var/lib/dpkg/status': 'a' * 64}}
-        self.assertEqual(nas.validate_request(valid), valid)
-        for changed in ({**valid, 'command': 'id'},
-                        {**valid, 'image_bytes': 0},
-                        {**valid, 'start_sector': 2048},
-                        {**valid, 'package_metadata': {'../../etc/shadow': 'a' * 64}},
-                        {'schema': 1, 'operation': 'unknown'}):
-            with self.subTest(changed=changed), self.assertRaises(RuntimeError):
-                nas.validate_request(changed)
 
     def test_fixed_helper_bounds_recreation_requests(self):
         valid = {'schema': 1, 'operation': 'plan', 'image_bytes': 4 * 1024 ** 3,
@@ -104,19 +176,6 @@ class NasHashTests(unittest.TestCase):
                         {**valid, 'sectors': valid['image_bytes'] // 512}):
             with self.subTest(changed=changed), self.assertRaises(RuntimeError):
                 repack.validate_request(changed)
-
-    def test_dispatcher_exposes_only_the_four_fixed_operations(self):
-        with patch.object(nas_request.checksum, 'main') as checksum:
-            nas_request.dispatch({'operation': 'probe'})
-            checksum.assert_called_once_with({'operation': 'probe'})
-        with patch.object(nas_request.recreation, 'repack', return_value={'cleanup_complete': True}) as recreation, \
-             patch('builtins.print') as output:
-            nas_request.dispatch({'operation': 'plan'})
-            recreation.assert_called_once_with({'operation': 'plan'})
-            self.assertIn('REPACK_RESULT ', output.call_args.args[0])
-        for request in ({'operation': 'shell'}, {'command': 'id'}, 'probe'):
-            with self.subTest(request=request), self.assertRaisesRegex(RuntimeError, 'Unknown NAS operation'):
-                nas_request.dispatch(request)
 
     def test_remote_rejects_changed_image_identity_and_geometry(self):
         header = bytearray(1024)
@@ -152,37 +211,6 @@ class NasHashTests(unittest.TestCase):
         self.image.symlink_to(self.stage / 'other')
         with self.assertRaises(RuntimeError):
             nas.hash_file(self.image, request)
-
-    def test_remote_failure_cleans_up_and_success_requires_cleanup(self):
-        request = {'start_sector': 1050624, 'sectors': 50331648, 'usb_root_uuid': self.m['usb_root_uuid']}
-        def run(*args):
-            if args[:2] == ('losetup', '-j'):
-                return ''
-            if args[0] == 'blkid':
-                return self.m['usb_root_uuid']
-            if 'BACK-FILE' in args:
-                return str(self.image)
-            return '/dev/loop-fixture'
-        mkdtemp = nas.tempfile.mkdtemp
-        with patch.object(nas.tempfile, 'mkdtemp', side_effect=lambda **kw: mkdtemp(dir=self.stage, **kw)), \
-             patch.object(nas, 'IMAGE', self.image), patch.object(nas, 'LOCK', self.stage / 'lock'), \
-             patch.object(nas, 'image_identity', return_value=self.image.stat()), \
-             patch.object(nas, 'verify_package_metadata', return_value=self.m['package_metadata']), \
-             patch.object(nas, 'run', side_effect=run), patch.object(nas.subprocess, 'run') as commands:
-            with patch.object(nas, 'hash_file', side_effect=RuntimeError('read failed')):
-                with self.assertRaisesRegex(RuntimeError, 'read failed'):
-                    nas.hash_image(request)
-            self.assertEqual([c.args[0][0] for c in commands.call_args_list], ['mount', 'umount', 'losetup'])
-            commands.reset_mock()
-            with patch.object(nas, 'hash_file', return_value={'sha256': 'a' * 64}):
-                self.assertTrue(nas.hash_image(request)['cleanup_complete'])
-            def fail_unmount(args, **kwargs):
-                if args[0] == 'umount':
-                    raise subprocess.CalledProcessError(1, args)
-            commands.side_effect = fail_unmount
-            with patch.object(nas, 'hash_file', return_value={'sha256': 'a' * 64}):
-                with self.assertRaises(subprocess.CalledProcessError):
-                    nas.hash_image(request)
 
     def test_metadata_content_detects_same_size_damage_and_added_files(self):
         database = self.stage/'var/lib/dpkg'

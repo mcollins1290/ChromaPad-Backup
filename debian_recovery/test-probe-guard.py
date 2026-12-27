@@ -51,25 +51,26 @@ for scenario in scenarios:
         if scenario=='wrong_partition':put('sys/class/block/mmcblk0p2/start','42')
         if scenario=='wrong_mbr':(root/'dev/mmcblk0').write_bytes(bytes(512))
         if scenario=='force_ro_off':put('sys/class/block/mmcblk0boot0/force_ro',0)
-        mock='''#!/usr/bin/python3
-import os,sys
-from pathlib import Path
-r=Path(os.environ['FIXTURE']); scenario=os.environ['SCENARIO']; name=Path(sys.argv[0]).name
-if name=='sleep':sys.exit(0)
-if name=='modprobe':sys.exit(1 if scenario=='module_failure' else 0)
-if name=='blkid':
- print('wrong' if os.environ.get('LATE_WRONG_ROOT') else '38327d56-529b-498f-8b1a-e81b534bfeb9');sys.exit(0)
-arg,dev=sys.argv[1:]; p=r/'ro'/Path(dev).name
-if arg=='--setro':
- if scenario=='setro_failure' and dev.endswith('p2'):sys.exit(1)
- p.write_text('1\\n')
-elif arg=='--getro':print(p.read_text().strip())
-elif arg=='--getsize64':print(42 if scenario=='wrong_capacity' else 15634268160)
-elif arg=='--getss':print(4096 if scenario=='wrong_sector_size' else 512)
-else:sys.exit(99)
+        # Shell, not Python: the discovery loop starts these up to 180 times.
+        mock='''#!/bin/sh
+case "${0##*/}" in
+ modprobe) [ "$SCENARIO" != module_failure ]; exit;;
+ blkid) [ -z "${LATE_WRONG_ROOT:-}" ] || { echo wrong; exit; }
+  echo 38327d56-529b-498f-8b1a-e81b534bfeb9; exit;;
+esac
+[ "$#" = 2 ] || exit 99
+state="$FIXTURE/ro/${2##*/}"
+case "$1" in
+ --setro) case "$SCENARIO:$2" in setro_failure:*p2) exit 1;; esac; echo 1 > "$state";;
+ --getro) cat "$state";;
+ --getsize64) [ "$SCENARIO" = wrong_capacity ] && echo 42 || echo 15634268160;;
+ --getss) [ "$SCENARIO" = wrong_sector_size ] && echo 4096 || echo 512;;
+ *) exit 99;;
+esac
 '''
-        for tool in ('blockdev','modprobe','sleep','blkid'):
+        for tool in ('blockdev','modprobe','blkid'):
             p=root/'bin'/tool;p.write_text(mock);p.chmod(0o755)
+        (root/'bin/sleep').symlink_to('/bin/true')
         test_source=source
         for path in ('/sys/','/dev/','/proc/','/run/'):
             test_source=test_source.replace(path,str(root)+path)

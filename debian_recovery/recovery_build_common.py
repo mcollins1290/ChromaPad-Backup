@@ -4,7 +4,6 @@ from pathlib import Path
 import chromapad_debian_backup as b
 
 LOCAL=Path(__file__).resolve().parent
-BASE=Path('/media/raid1/coprint_2_debian')
 TOOLS=Path(os.environ.get('CHROMAPAD_BUILD_TOOLS','/var/tmp/chromapad-build-tools-6l5r2nhw/extracted'))
 LEGACY_USB_PARTS=[(2048,1048576),(1050624,25165824)]
 USB_PARTS=[(2048,1048576),(1050624,50331648)]
@@ -18,6 +17,16 @@ def configure_layout(image_bytes):
               and root_bytes%(512*1024**2)==0,'Unsupported recovery image capacity')
     USB_PARTS=[(2048,1048576),(1050624,root_bytes//512)]
     USB_BYTES=image_bytes
+
+def verify_tools(source):
+    """Refuse to run if any installed builder file differs from its deployment."""
+    rec=json.loads((source/'tool-manifest.json').read_text())
+    b.require(rec['kind']=='chromapad-recovery-builder-tools','Unexpected tool manifest')
+    for name,checksum in rec['files'].items():
+        path=source/name
+        b.require(not Path(name).is_absolute() and '..' not in Path(name).parts and path.is_file() and not path.is_symlink(),'Unsafe builder file')
+        b.require(b.digest(path)==checksum,'Builder file changed: '+name)
+    return rec
 
 NATIVE=platform.machine() in ('aarch64','arm64')
 
@@ -37,15 +46,6 @@ def private():
         os.environ['LD_LIBRARY_PATH']=str(TOOLS/'usr/lib/x86_64-linux-gnu')
     os.umask(0o077)
     install_signal_handlers()
-
-@contextlib.contextmanager
-def project():
-    b.require(BASE.is_dir(),'NAS project unavailable')
-    meta=json.loads((LOCAL/'recovery-usb-stage.json').read_text())
-    stage=Path(meta['stage'])
-    b.require(stage.parent==BASE/'experiments' and stage.name.startswith('debian-recovery-') and not stage.is_symlink(),'Unsafe stage')
-    b.require(stage.resolve().parent==BASE.resolve()/'experiments','Stage escaped project')
-    yield stage,meta
 
 @contextlib.contextmanager
 def usb_image(stage,writable=False,image=None):

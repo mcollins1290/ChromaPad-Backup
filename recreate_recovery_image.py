@@ -14,9 +14,7 @@ import rolling_backup as controller
 
 def remote(rolling, request):
     request = {'schema': 1, **request}
-    command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-               '-o', 'StrictHostKeyChecking=yes', '-o', 'ServerAliveInterval=15',
-               '-o', 'ServerAliveCountMax=3', 'chromapad-backup@192.168.0.2']
+    command = [*rolling.SSH, rolling.NAS]
     with tempfile.NamedTemporaryFile(mode='w+', prefix='chromapad-repack-', suffix='.log', delete=False) as log:
         print('NAS recreation log: ' + log.name, flush=True)
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True)

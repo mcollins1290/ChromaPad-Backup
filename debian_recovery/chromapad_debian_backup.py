@@ -1,11 +1,4 @@
-#!/usr/bin/env python3
-"""Create and validate a separate Debian eMMC recovery-source image.
-
-No physical-device writes, reboot, vendor recovery execution or stock-image update.
-Default is a read-only plan. --capture creates a new private backup directory.
-The resulting image is an eMMC-layout archive, NOT an automatic USB installer.
-"""
-import argparse
+"""Shared pad helpers: device identity, quiescing, copy rules and boot validation."""
 import contextlib
 import datetime
 import fcntl
@@ -14,18 +7,11 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
-import signal
-import stat
 import struct
 import subprocess
-import sys
-import tempfile
 import time
 import zlib
 
-BASE = Path('/media/raid1/coprint_2_debian/backups')
-STOCK = Path('/media/raid1/coprint')
 CID = '150100414a4e4234520735a5fac66300'
 ROOT_UUID = '89ebf872-79e9-488b-84d7-5ffb49263c0e'
 FAT_UUID = 'B1C3-F827'
@@ -102,38 +88,6 @@ def validate_mbr(data):
     require(not any(data[478:510]), 'Unexpected extra partitions')
 
 
-def check_destination(base):
-    require(base == BASE and base.resolve() == base, 'Only the dedicated Debian backup directory is allowed')
-    require(not base.is_symlink() and not base.resolve().is_relative_to(STOCK.resolve()), 'Unsafe output path')
-    for parent in [base.parent, *base.parents]:
-        require(not parent.is_symlink(), 'Symlinked output ancestor')
-    free = shutil.disk_usage(base.parent).free  # Trigger the configured automount.
-    mounts = json.loads(run('findmnt', '-J', '-T', base.parent))['filesystems']
-    actual = [m for m in mounts if m['fstype'] != 'autofs']
-    require(len(actual) == 1 and actual[0]['fstype'] in ('nfs', 'nfs4') and actual[0]['source'] == '192.168.0.2:/media/raid1', 'Expected NAS mount is absent')
-    require(free > SIZE*2, 'Less than two image sizes of free NAS space')
-
-
-def stock_reference():
-    anchor = STOCK/'coprint.img'
-    target = anchor.resolve(strict=True)
-    s = target.stat()
-    return {'anchor': str(anchor), 'link': os.readlink(anchor) if anchor.is_symlink() else None,
-            'target': str(target), 'bytes': s.st_size, 'mtime_ns': s.st_mtime_ns,
-            'mbr_sha256': digest(target, 0, 512)}
-
-
-def owner_access(directory):
-    """Keep private modes but let the existing stock-backup owner read via SMB."""
-    require(directory.parent == BASE and directory.is_dir() and not directory.is_symlink(), 'Unsafe publication directory')
-    owner = (STOCK/'coprint.img').resolve(strict=True).stat()
-    for p in directory.rglob('*'):
-        os.chown(p, owner.st_uid, owner.st_gid, follow_symlinks=False)
-    os.chown(directory, owner.st_uid, owner.st_gid)
-    os.chown(BASE, owner.st_uid, owner.st_gid)
-    return {'uid': owner.st_uid, 'gid': owner.st_gid}
-
-
 def source_identity(printers_stopped=True):
     require(os.geteuid() == 0, 'Run as root')
     require(Path('/etc/chromapad-emmc').is_file(), 'Not the installed Debian eMMC system')
@@ -192,58 +146,6 @@ def cleanup_image(image, loops, mounts):
         except Exception as exc:
             errors.append(loop+': '+str(exc))
     require(not errors, 'Image cleanup incomplete: '+'; '.join(errors))
-
-
-@contextlib.contextmanager
-def mounted_image(image, work, writable=False):
-    require(image.is_file() and not image.is_symlink(), 'Image must be a regular file, not a symlink')
-    require(stat.S_ISREG(image.stat().st_mode) and image.stat().st_size == SIZE, 'Wrong image type or size')
-    loops, mounts = [], []
-    try:
-        points = []
-        for index, (start, sectors, kind) in enumerate(PARTS):
-            args = ['losetup', '--find', '--show', '--offset', start*512, '--sizelimit', sectors*512]
-            if not writable:
-                args.append('--read-only')
-            loop = run(*args, image)
-            loops.append(loop)
-            require(re.fullmatch(r'/dev/loop[0-9]+', loop), 'Unexpected loop name')
-            require(run('losetup', '-n', '-O', 'BACK-FILE', loop) == str(image), 'Wrong loop backing file')
-            point = work/('fat' if index == 0 else 'root')
-            point.mkdir(exist_ok=True)
-            opts = 'rw,noatime,nosuid,nodev' if writable else 'ro,noload,nosuid,nodev,noexec'
-            if index == 0:
-                opts = opts.replace(',noload', '')
-            command('mount', '-t', 'vfat' if index == 0 else 'ext4', '-o', opts, loop, point)
-            mounts.append((loop, point))
-            points.append(point)
-        yield points
-    finally:
-        cleanup_image(image, loops, mounts)
-
-
-def format_partition(image, index):
-    start, sectors, kind = PARTS[index]
-    loop = run('losetup', '--find', '--show', '--offset', start*512, '--sizelimit', sectors*512, image)
-    try:
-        require(run('losetup', '-n', '-O', 'BACK-FILE', loop) == str(image), 'Wrong format loop')
-        if index == 0:
-            command('mkfs.vfat', '-F', '32', '-i', FAT_UUID.replace('-', ''), '-n', 'BOOT', loop)
-        else:
-            command('mkfs.ext4', '-F', '-E', 'nodiscard,lazy_itable_init=0,lazy_journal_init=0', '-U', ROOT_UUID, '-L', 'CP_DEBIAN_EMMC', '-m', '1', loop)
-    finally:
-        command('losetup', '-d', loop)
-
-
-def fsck_image(image, work):
-    for i, (start, sectors, kind) in enumerate(PARTS):
-        loop = run('losetup', '--find', '--show', '--read-only', '--offset', start*512, '--sizelimit', sectors*512, image)
-        try:
-            require(run('losetup', '-n', '-O', 'BACK-FILE', loop) == str(image), 'Wrong fsck loop')
-            with (work/('fsck-fat.txt' if i == 0 else 'fsck-root.txt')).open('w') as log:
-                command(*(['fsck.vfat', '-n'] if i == 0 else ['e2fsck', '-f', '-n']), loop, stdout=log, stderr=subprocess.STDOUT)
-        finally:
-            command('losetup', '-d', loop)
 
 
 @contextlib.contextmanager
@@ -307,148 +209,6 @@ def validate_boot(fat, root):
     return {'generation': generation, 'bootargs': ' '.join(args), 'status': 'PASS'}
 
 
-def copy_region(source, dest, start, end):
-    with Path(source).open('rb', buffering=0) as src, Path(dest).open('r+b', buffering=0) as dst:
-        src.seek(start); dst.seek(start)
-        left = end-start
-        while left:
-            data = src.read(min(left, 4*1024*1024))
-            require(bool(data), 'Short protected-region read')
-            dst.write(data); left -= len(data)
-        os.fsync(dst.fileno())
-
-
 def phase(work, text):
     print(stamp(), text, flush=True)
     record(work/'status.json', {'utc': stamp(), 'phase': text, 'state': 'RUNNING'})
-
-
-def capture():
-    identity = source_identity()
-    check_destination(BASE)
-    stock_before = stock_reference()
-    BASE.mkdir(mode=0o700, exist_ok=True)
-    with (BASE/'.backup.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        generation = 'debian-emmc-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-        work = Path(tempfile.mkdtemp(prefix='.incomplete-'+generation+'-', dir=BASE))
-        print('BACKUP_WORK='+str(work), flush=True)
-        image = work/'debian-emmc.img'
-        try:
-            with image.open('xb') as f:
-                f.truncate(SIZE)
-            record(work/'source.json', identity)
-            record(work/'stock-before.json', stock_before)
-            phase(work, 'Copying protected regions into the new regular-file image')
-            protected = {}
-            for start, end in RANGES:
-                copy_region(identity['disk'], image, start, end)
-                protected[str(start)+':'+str(end)] = digest(image, start, end-start)
-                require(protected[str(start)+':'+str(end)] == digest(identity['disk'], start, end-start), 'Protected-region readback mismatch')
-            for suffix in ('boot0', 'boot1'):
-                with open(identity['disk']+suffix, 'rb') as src, (work/(suffix+'.bin')).open('xb') as dst:
-                    shutil.copyfileobj(src, dst, 1024*1024)
-            phase(work, 'Formatting only loop-backed image filesystems')
-            format_partition(image, 0); format_partition(image, 1)
-            with mounted_image(image, work, writable=True) as (fat, root):
-                phase(work, 'Initial root copy while applications remain running')
-                with (work/'rsync-initial.txt').open('w') as log:
-                    p = subprocess.run(RSYNC+['--stats', '/', str(root)+'/'], stdout=log, stderr=subprocess.STDOUT)
-                    require(p.returncode in (0, 24), 'Initial rsync failed')
-                phase(work, 'Final application-consistent copy; temporarily stopping application writers')
-                with quiesced(work):
-                    with (work/'rsync-final.txt').open('w') as log:
-                        command(*RSYNC, '--checksum', '--stats', '/', str(root)+'/', stdout=log, stderr=subprocess.STDOUT)
-                    with (work/'rsync-fat.txt').open('w') as log:
-                        command('rsync', '-rt', '--delete', '--modify-window=1', '/boot/emmc/', str(fat)+'/', stdout=log, stderr=subprocess.STDOUT)
-                    difference = run(*RSYNC, '--checksum', '--dry-run', '--itemize-changes', '/', str(root)+'/')
-                    (work/'root-comparison.txt').write_text(difference+'\n')
-                    comparison = comparison_result(difference)
-                    record(work/'root-comparison-policy.json', comparison)
-                    require(not comparison['blocking'], 'Source changed during final copy; refusing publication')
-                    require(not run('rsync', '-rcn', '--delete', '--itemize-changes', '/boot/emmc/', str(fat)+'/'), 'FAT copy differs')
-                    boot = validate_boot(fat, root)
-                    require(source_identity() == identity, 'Source boot or active boot entry changed')
-                    command('sync', '-f', root); command('sync', '-f', fat)
-                phase(work, 'Applications restored; unmounting and checking image filesystems')
-            fsck_image(image, work)
-            phase(work, 'Sealing complete image checksum')
-            require(stock_reference() == stock_before, 'Stock anchor/reference changed')
-            files = {p.name: {'bytes': p.stat().st_size, 'sha256': digest(p)} for p in [image, work/'boot0.bin', work/'boot1.bin']}
-            manifest = {'schema': 1, 'kind': 'chromapad-debian-emmc-backup', 'created_utc': stamp(),
-                        'generation': generation, 'source': identity, 'files': files, 'protected_regions': protected,
-                        'boot': boot, 'excluded_contents': EXCLUDES, 'stock_unchanged': True,
-                        'application_copy_verified': True, 'automatic_usb_recovery': False,
-                        'physical_restore_tested': False}
-            shutil.copy2(Path(__file__), work/'chromapad_debian_backup.py')
-            record(work/'manifest.json', manifest)
-            record(work/'status.json', {'state': 'VERIFIED', 'utc': stamp(), 'phase': 'Backup published; physical restore not tested'})
-            dest = BASE/generation
-            require(not dest.exists(), 'Backup generation already exists')
-            command('sync', '-f', work)
-            os.rename(work, dest)
-            owner_access(dest)
-            link = BASE/'debian-latest.img'
-            require(not link.exists() or link.is_symlink(), 'Refusing to replace a non-symlink Debian anchor')
-            pending = BASE/('.latest-'+generation)
-            pending.symlink_to(generation+'/debian-emmc.img')
-            os.replace(pending, link)
-            command('sync', '-f', BASE)
-            print(json.dumps({'status': 'BACKUP_PUBLISHED', 'directory': str(dest), 'image_sha256': files['debian-emmc.img']['sha256']}, indent=2), flush=True)
-            return dest
-        except BaseException as exc:
-            if work.exists():
-                record(work/'status.json', {'state': 'FAILED', 'utc': stamp(), 'error': str(exc), 'published': False})
-            raise
-
-
-def verify(directory):
-    directory = directory.resolve(strict=True)
-    manifest = json.loads((directory/'manifest.json').read_text())
-    require(manifest['schema'] == 1 and manifest['kind'] == 'chromapad-debian-emmc-backup', 'Wrong backup format')
-    require(manifest['source']['cid'] == CID, 'Wrong backup device')
-    require(set(manifest['files']) == {'debian-emmc.img', 'boot0.bin', 'boot1.bin'}, 'Unexpected payload set')
-    for name, rec in manifest['files'].items():
-        p = directory/name
-        require(p.is_file() and not p.is_symlink(), 'Unsafe backup payload')
-        require(p.stat().st_size == rec['bytes'] and digest(p) == rec['sha256'], 'Checksum mismatch: '+name)
-    image = directory/'debian-emmc.img'
-    with image.open('rb') as f:
-        validate_mbr(f.read(512))
-    for start, end in RANGES:
-        require(digest(image, start, end-start) == manifest['protected_regions'][str(start)+':'+str(end)], 'Protected range mismatch')
-    with tempfile.TemporaryDirectory(prefix='chromapad-backup-verify-', dir='/var/tmp') as t:
-        work = Path(t)
-        fsck_image(image, work)
-        with mounted_image(image, work) as (fat, root):
-            require(validate_boot(fat, root) == manifest['boot'], 'Boot metadata mismatch')
-    print(json.dumps({'status': 'BACKUP_VERIFIED', 'directory': str(directory), 'physical_restore_tested': False}, indent=2))
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    g = p.add_mutually_exclusive_group()
-    g.add_argument('--capture', action='store_true')
-    g.add_argument('--verify', type=Path)
-    p.add_argument('--private', action='store_true', help=argparse.SUPPRESS)
-    a = p.parse_args()
-    os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
-    os.umask(0o077)
-    if not a.capture and a.verify is None:
-        check_destination(BASE)
-        print(json.dumps({'status': 'PLAN_ONLY', 'source': source_identity(), 'output': str(BASE),
-                          'stock_reference': stock_reference(), 'temporarily_stops_apps': True,
-                          'image_type': 'eMMC-layout recovery source; not USB auto-installer', 'writes_performed': False}, indent=2))
-        return
-    require(os.geteuid() == 0, 'Root required')
-    if not a.private:
-        os.execvp('unshare', ['unshare', '--mount', '--propagation', 'private', sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], '--private'])
-    def interrupted(signum, frame):
-        raise RuntimeError('Interrupted by signal '+str(signum))
-    signal.signal(signal.SIGTERM, interrupted)
-    signal.signal(signal.SIGINT, interrupted)
-    capture() if a.capture else verify(a.verify)
-
-
-if __name__ == '__main__':
-    main()

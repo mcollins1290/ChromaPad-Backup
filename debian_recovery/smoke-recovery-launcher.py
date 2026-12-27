@@ -26,8 +26,3 @@ def smoke(stage,m,image=None):
         b.record(stage/'reports/launcher-smoke.json',result);print(json.dumps(result,indent=2))
     finally:
         for p in reversed(mounts):b.command('umount',p)
-
-
-if __name__=='__main__':
-    c.private()
-    with c.project() as (stage,m):smoke(stage,m)

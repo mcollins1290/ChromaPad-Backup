@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 """Update one Debian recovery image in place, preserving the stock fallback."""
 import argparse
-import contextlib
 import datetime
 import fcntl
 import json
@@ -13,9 +12,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 import printer_lifecycle as printers
-from promote_backup import anchor_identity, atomic_json, sync_dir
 
 BUILDER = Path('/usr/local/lib/chromapad-recovery-builder')
 DEST = Path('/media/raid1/coprint')
@@ -23,8 +22,7 @@ IMAGE = DEST / 'coprint-debian.img'
 STATE = DEST / 'coprint-debian.json'
 INFO = DEST / 'backup-info'
 DEPENDENCIES = ('ssh', 'rsync', 'mkimage', 'fdtget', 'readelf', 'losetup', 'mount', 'umount',
-                'unshare', 'cpio', 'gzip', 'fsck.vfat', 'e2fsck', 'mkfs.vfat',
-                'mkfs.ext4', 'resize2fs', 'fstrim', 'blkid', 'findmnt', 'chroot', 'journalctl')
+                'unshare', 'cpio', 'gzip', 'e2fsck', 'mkfs.vfat', 'mkfs.ext4', 'resize2fs', 'blkid', 'findmnt', 'chroot', 'journalctl')
 
 
 def require(ok, message):
@@ -34,6 +32,41 @@ def require(ok, message):
 
 def stamp():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_json(path, data):
+    pending = path.with_name('.' + path.name + '-' + uuid.uuid4().hex)
+    try:
+        with pending.open('x') as f:
+            json.dump(data, f, indent=2)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(pending, path)
+        sync_dir(path.parent)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def anchor_identity(dest):
+    anchor = dest / 'coprint.img'
+    require(dest.is_dir() and not dest.is_symlink(), 'Invalid coprint directory')
+    require(anchor.exists(), 'Existing coprint.img is missing or dangling')
+    target = anchor.resolve(strict=True)
+    require(target.parent == dest.resolve(), 'Existing image escapes coprint directory')
+    st = target.stat()
+    require(stat.S_ISREG(st.st_mode), 'Existing image is not a regular file')
+    return {'link': os.readlink(anchor) if anchor.is_symlink() else None,
+            'target': str(target), 'device': st.st_dev, 'inode': st.st_ino,
+            'bytes': st.st_size, 'mtime_ns': st.st_mtime_ns}
 
 
 def managed_record(image, state, size):
@@ -60,9 +93,8 @@ def required_space(image, size):
 def load_builder():
     source = BUILDER.resolve(strict=True)
     sys.path.insert(0, str(source))
-    import chromapad_recovery_backup as workflow
     import rolling_recovery as rolling
-    workflow.verify_tools(source)
+    rolling.c.verify_tools(source)
     if IMAGE.exists() or IMAGE.is_symlink():
         record = managed_record(IMAGE, STATE, IMAGE.lstat().st_size)
         rolling.c.configure_layout(record['bytes'])
@@ -91,8 +123,6 @@ def readiness(rolling):
             f'Need {needed / 1024**3:.2f} GiB free for growth of the rolling image and reports')
     require(shutil.disk_usage('/var/tmp').free >= 1536 * 1024 ** 2,
             'Need 1.5 GiB free on the pad for disposable boot/runtime build files')
-    old = rolling.b.run('systemctl', 'show', 'chromapad-debian-recovery-backup.service', '-p', 'ActiveState', '--value')
-    require(old not in ('active', 'activating', 'deactivating'), 'The older backup service is running')
     rolling.b.source_identity(printers_stopped=False)
     source_metadata = rolling.nas.package_metadata(Path('/'))
     rolling.nas_preflight()
@@ -129,10 +159,13 @@ def compact_reports(stage, owner):
         target.write_bytes(content)
         target.chmod(0o600)
         os.chown(target, owner.st_uid, owner.st_gid)
-    # The preliminary copy was removed; do not present its older report as current.
-    obsolete = INFO / 'rsync-initial.txt'
-    require(not obsolete.is_symlink(), 'Unsafe obsolete backup report')
-    obsolete.unlink(missing_ok=True)
+    # Reports of steps that moved to the NAS; do not present old ones as current.
+    for name in ('rsync-initial.txt', 'runtime-copy.txt', 'nas-payload-hash.txt', 'outer-fat-fsck.txt',
+                 'outer-root-fsck.txt', 'root-fsck-before.txt', 'root-fsck-after.txt',
+                 'usb-fat-fsck.txt', 'usb-root-fsck.txt'):
+        obsolete = INFO / name
+        require(not obsolete.is_symlink(), 'Unsafe obsolete backup report')
+        obsolete.unlink(missing_ok=True)
     os.chown(INFO, owner.st_uid, owner.st_gid)
 
 
@@ -221,20 +254,21 @@ def cancelled_cleanly(rolling, cursor, exc):
             os.fsync(stream.fileno())
         errors = kernel_storage_errors(rolling, cursor)
         require(not errors, 'Kernel reported storage errors: ' + '\n'.join(errors[:5]))
+        # The NAS waits for its own unmount and checks its own kernel log.
+        rolling.release_image(IMAGE)
         return True
     except Exception as problem:
         print('Cancelled backup could not be confirmed intact: ' + str(problem), flush=True)
         return False
 
 
-def ensure_capacity(rolling, stage, record, owner, source_used):
+def ensure_capacity(rolling, record, owner, source_used, used, free):
+    """Grow the detached image if needed; return whether it changed."""
     c, b = rolling.c, rolling.b
-    with c.usb_image(stage, image=IMAGE) as (_, root):
-        usage = shutil.disk_usage(root)
     growth = source_used-record.get('source_used_bytes', source_used)
-    extra = capacity_for_growth(usage.used, usage.free, growth)
+    extra = capacity_for_growth(used, free, growth)
     if not extra:
-        return
+        return False
     require(shutil.disk_usage(DEST).free > extra+512*1024**2, 'Insufficient NAS space for recovery growth')
     new_bytes = record['bytes']+extra
     # Validate the prospective geometry before making any changes.
@@ -256,10 +290,14 @@ def ensure_capacity(rolling, stage, record, owner, source_used):
     loop = b.run('losetup', '--find', '--show', '--offset', start*512, '--sizelimit', sectors*512, IMAGE)
     try:
         require(b.run('losetup', '-n', '-O', 'BACK-FILE', loop) == str(IMAGE), 'Wrong growth loop')
+        # resize2fs insists on a complete check since the last mount.
+        result = subprocess.run(['e2fsck', '-f', '-p', loop])
+        require(result.returncode in (0, 1), 'Recovery filesystem needs inspection before growth')
         b.command('resize2fs', loop)
         b.command('e2fsck', '-f', '-n', loop)
     finally:
         b.cleanup_image(IMAGE, [loop], [])
+    return True
 
 
 def run(rolling):
@@ -299,16 +337,18 @@ def run(rolling):
                 print('Full source content checksums required for initial capture or recovery after failure.', flush=True)
             try:
                 with rolling.timed(stage, 'backup_work_total'):
-                    if not record['initialized']:
+                    existing = record['initialized']
+                    if not existing:
                         with rolling.timed(stage, 'image_initialization'):
                             rolling.initialize(IMAGE, m)
                         record['initialized'] = True
                         save_state(record, owner)
-                    else:
-                        with rolling.timed(stage, 'outer_filesystem_checks'):
-                            rolling.check_filesystems(IMAGE, stage, repair=True)
+                    with rolling.timed(stage, 'nas_open'):
+                        usage = rolling.open_image(IMAGE, stage, m, verify_contents)
+                    if existing:
                         with rolling.timed(stage, 'capacity_check_and_growth'):
-                            ensure_capacity(rolling, stage, record, owner, source_used)
+                            if ensure_capacity(rolling, record, owner, source_used, usage['used'], usage['free']):
+                                rolling.open_image(IMAGE, stage, m, True)
                     # Formatting and resizing are finished; only file copies follow.
                     resumable = True
                     with rolling.timed(stage, 'capture_total'):

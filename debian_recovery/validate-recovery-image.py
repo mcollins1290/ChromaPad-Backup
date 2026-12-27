@@ -3,7 +3,7 @@ from pathlib import Path
 import recovery_build_common as c
 from recovery_build_common import b
 import chromapad_recovery as r
-def validate(stage,m,image=None):
+def validate(stage,m,image=None,check_filesystems=None):
     pin=json.loads((stage/'payload/release.json').read_text())['manifest_sha256']
     b.require((stage/'reports/config-built.json').exists(),'Configuration incomplete')
     with c.usb_image(stage,image=image) as (fat,root):
@@ -65,7 +65,8 @@ def validate(stage,m,image=None):
             finally:b.command('umount',ram)
         finally:ram.rmdir()
     # Check unmounted filesystems without allowing any repair writes.
-    for i,(start,sectors) in enumerate(c.USB_PARTS):
+    if check_filesystems is not None:check_filesystems()
+    for i,(start,sectors) in enumerate(c.USB_PARTS if check_filesystems is None else ()):
         loop=b.run('losetup','--find','--show','--read-only','--offset',start*512,'--sizelimit',sectors*512,image if image is not None else stage/'recovery-usb.img')
         try:
             with (stage/'reports'/('usb-fat-fsck.txt' if i==0 else 'usb-root-fsck.txt')).open('w') as log:
@@ -74,8 +75,3 @@ def validate(stage,m,image=None):
     result={'status':'PASS','manifest_sha256':pin,'payload_embedded_checksum_verified':True,'automatic_restore_armed':True,'arm_toolchain_smoke_passed':True,'usb_filesystems_clean':True,'physical_boot_tested':False}
     b.record(stage/'reports/image-validation.json',result);b.record(stage/'reports/recovery-image-validation.json',result)
     print(json.dumps(result,indent=2))
-
-
-if __name__=='__main__':
-    c.private()
-    with c.project() as (stage,m):validate(stage,m)

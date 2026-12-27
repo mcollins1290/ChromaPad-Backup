@@ -54,19 +54,6 @@ class BackupSafetyTests(unittest.TestCase):
         for line in ['.f..t...... run/file', '.d..t...... etc/', '>fcs....... etc/passwd']:
             self.assertTrue(b.comparison_result(line)['blocking'])
 
-    def test_rejects_stock_destination(self):
-        with self.assertRaises(RuntimeError):
-            b.check_destination(b.STOCK)
-
-    def test_rejects_arbitrary_destination(self):
-        with self.assertRaises(RuntimeError):
-            b.check_destination(Path('/tmp/backup'))
-
-    def test_owner_change_rejects_outside_backup_directory(self):
-        with tempfile.TemporaryDirectory() as d:
-            with self.assertRaisesRegex(RuntimeError, 'Unsafe publication directory'):
-                b.owner_access(Path(d))
-
     def test_wrong_mbr(self):
         with self.assertRaises(RuntimeError):
             b.validate_mbr(bytes(512))
@@ -76,19 +63,6 @@ class BackupSafetyTests(unittest.TestCase):
             p = Path(d)/'file'; p.write_bytes(b'abc')
             with self.assertRaises(RuntimeError):
                 b.digest(p, 0, 4)
-
-    def test_no_mount_of_symlink(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = Path(d)/'file'; p.touch()
-            link = Path(d)/'link'; link.symlink_to(p)
-            with self.assertRaises(RuntimeError), b.mounted_image(link, Path(d)):
-                self.fail('Accepted symlink')
-
-    def test_no_mount_of_wrong_size(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = Path(d)/'file'; p.touch()
-            with self.assertRaises(RuntimeError), b.mounted_image(p, Path(d)):
-                self.fail('Accepted short file')
 
     def make_boot(self, work):
         fat, root = work/'fat', work/'root'

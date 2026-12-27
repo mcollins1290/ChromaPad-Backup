@@ -19,8 +19,3 @@ def audit(stage,m,image=None):
         b.require(m['usb_root_uuid']!=m['root_uuid'],'USB/eMMC root UUID collision')
     result={'status':'PASS','usb_bytes':c.USB_BYTES,'partitions':[list(x) for x in c.USB_PARTS],'disk_id':m['usb_disk_id'],'root_uuid':m['usb_root_uuid'],'fat_uuid':m['usb_fat_uuid'],'emmc_identity_collision':False}
     b.record(stage/'reports/usb-layout.json',result);print(json.dumps(result,indent=2))
-
-
-if __name__=='__main__':
-    c.private()
-    with c.project() as (stage,m):audit(stage,m)
