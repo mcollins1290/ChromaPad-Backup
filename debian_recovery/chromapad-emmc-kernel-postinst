@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+
+# Debian kernel post-install hook for the ChromaPad's custom U-Boot payload.
+# /boot/vmlinuz-* alone is not used by the firmware; publish a validated,
+# versioned eMMC boot generation after DKMS and initramfs hooks have finished.
+
+kernel=${1-}
+case "$kernel" in
+    6.12.*+deb13-arm64) ;;
+    *)
+        echo "chromapad-emmc: refusing unreviewed kernel version: $kernel" >&2
+        exit 1
+        ;;
+esac
+
+[ -f /etc/chromapad-emmc ] || exit 0
+[ -x /usr/local/sbin/chromapad-update-emmc-boot ] || {
+    echo "chromapad-emmc: boot publisher is missing" >&2
+    exit 1
+}
+
+recorded_kernel=$(
+    python3 -c 'import json; print(json.load(open("/usr/lib/chromapad/emmc/identifiers.json"))["kernel"])'
+)
+if [ "$recorded_kernel" = "$kernel" ]; then
+    echo "chromapad-emmc: boot payload already records $kernel"
+    exit 0
+fi
+
+echo "chromapad-emmc: publishing validated eMMC boot payload for $kernel"
+exec /usr/local/sbin/chromapad-update-emmc-boot "$kernel" --publish

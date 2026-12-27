@@ -6,6 +6,7 @@ import datetime
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import stat
@@ -21,9 +22,9 @@ DEST = Path('/media/raid1/coprint')
 IMAGE = DEST / 'coprint-debian.img'
 STATE = DEST / 'coprint-debian.json'
 INFO = DEST / 'backup-info'
-DEPENDENCIES = ('rsync', 'mkimage', 'fdtget', 'readelf', 'losetup', 'mount', 'umount',
+DEPENDENCIES = ('ssh', 'rsync', 'mkimage', 'fdtget', 'readelf', 'losetup', 'mount', 'umount',
                 'unshare', 'cpio', 'gzip', 'fsck.vfat', 'e2fsck', 'mkfs.vfat',
-                'mkfs.ext4', 'fstrim', 'blkid', 'findmnt', 'chroot')
+                'mkfs.ext4', 'resize2fs', 'fstrim', 'blkid', 'findmnt', 'chroot', 'journalctl')
 
 
 def require(ok, message):
@@ -62,6 +63,9 @@ def load_builder():
     import chromapad_recovery_backup as workflow
     import rolling_recovery as rolling
     workflow.verify_tools(source)
+    if IMAGE.exists() or IMAGE.is_symlink():
+        record = managed_record(IMAGE, STATE, IMAGE.lstat().st_size)
+        rolling.c.configure_layout(record['bytes'])
     return rolling
 
 
@@ -90,11 +94,16 @@ def readiness(rolling):
     old = rolling.b.run('systemctl', 'show', 'chromapad-debian-recovery-backup.service', '-p', 'ActiveState', '--value')
     require(old not in ('active', 'activating', 'deactivating'), 'The older backup service is running')
     rolling.b.source_identity(printers_stopped=False)
+    source_metadata = rolling.nas.package_metadata(Path('/'))
+    rolling.nas_preflight()
     checked = printers.plan()
     return {'status': 'PLAN_ONLY', 'image': str(IMAGE), 'destination': str(DEST / 'coprint.img'),
             'mode': 'UPDATE_IN_PLACE' if record else 'CREATE_FIRST_DEBIAN_IMAGE',
             'nas_free_required_bytes': needed, 'pad_scratch_required_bytes': 1536 * 1024 ** 2,
             'dated_images_created': False, 'stock_fallback_preserved': True,
+            'source_package_metadata_files': len(source_metadata),
+            'image_state': record.get('state') if record else 'NOT_CREATED',
+            'requires_source_content_checksums': needs_content_check(record),
             'writes_performed': False, 'previous': before, **checked}, record
 
 
@@ -120,6 +129,10 @@ def compact_reports(stage, owner):
         target.write_bytes(content)
         target.chmod(0o600)
         os.chown(target, owner.st_uid, owner.st_gid)
+    # The preliminary copy was removed; do not present its older report as current.
+    obsolete = INFO / 'rsync-initial.txt'
+    require(not obsolete.is_symlink(), 'Unsafe obsolete backup report')
+    obsolete.unlink(missing_ok=True)
     os.chown(INFO, owner.st_uid, owner.st_gid)
 
 
@@ -155,13 +168,110 @@ def cleanup_stage(rolling, stage, owner):
         shutil.rmtree(stage)
 
 
+def capacity_for_growth(used, free, source_growth):
+    """Budget both saved-system and runtime growth; never shrink an image."""
+    reserve = max(1024 ** 3, (used + 9) // 10)
+    required = 2 * max(0, source_growth) + reserve
+    quantum = 512 * 1024 ** 2
+    return 0 if free >= required else ((required-free+quantum-1)//quantum)*quantum
+
+
+def needs_content_check(record):
+    if record is None or record.get('state') not in ('READY', 'CANCELLED'):
+        return True
+    # A cancelled run must have recorded explicitly that its writes were intact.
+    return record.get('needs_source_checksum', record['state'] == 'CANCELLED')
+
+
+def kernel_checkpoint(rolling):
+    line = rolling.b.run('journalctl', '-k', '-n', '1', '-o', 'json', '--no-pager')
+    require(bool(line), 'Kernel journal is unavailable; cannot monitor backup storage errors')
+    return json.loads(line)['__CURSOR']
+
+
+def kernel_storage_errors(rolling, cursor):
+    output = rolling.b.run('journalctl', '-k', '--after-cursor', cursor, '-o', 'json', '--no-pager')
+    pattern = r'I/O error|lost async page write|critical space allocation error|failed to convert unwritten extents|EXT4-fs (?:error|warning)|EXT4-fs.*(?:Aborting journal|Remounting filesystem read-only)'
+    errors = []
+    for line in output.splitlines():
+        message = str(json.loads(line).get('MESSAGE', ''))
+        if re.search(pattern, message, re.IGNORECASE):
+            errors.append(message)
+    return errors
+
+
+def check_kernel_storage(rolling, stage, cursor):
+    errors = kernel_storage_errors(rolling, cursor)
+    rolling.b.record(stage/'reports/kernel-storage.json', {'status': 'FAIL' if errors else 'PASS', 'errors': errors})
+    require(not errors, 'Kernel reported storage errors during backup: ' + '\n'.join(errors[:5]))
+
+
+def cancelled_cleanly(rolling, cursor, exc):
+    """True only when a requested stop left every completed file write intact.
+
+    rsync renames a file into place only once complete, so an interrupted copy is
+    safe to resume by size/mtime unless storage lost writes. Cleanup failures
+    replace the Interrupted exception and therefore never reach this as a cancel.
+    """
+    if not isinstance(exc, rolling.c.Interrupted):
+        return False
+    try:
+        require(not rolling.b.run('losetup', '-j', IMAGE), 'Rolling image is still attached')
+        with IMAGE.open('rb') as stream:
+            os.fsync(stream.fileno())
+        errors = kernel_storage_errors(rolling, cursor)
+        require(not errors, 'Kernel reported storage errors: ' + '\n'.join(errors[:5]))
+        return True
+    except Exception as problem:
+        print('Cancelled backup could not be confirmed intact: ' + str(problem), flush=True)
+        return False
+
+
+def ensure_capacity(rolling, stage, record, owner, source_used):
+    c, b = rolling.c, rolling.b
+    with c.usb_image(stage, image=IMAGE) as (_, root):
+        usage = shutil.disk_usage(root)
+    growth = source_used-record.get('source_used_bytes', source_used)
+    extra = capacity_for_growth(usage.used, usage.free, growth)
+    if not extra:
+        return
+    require(shutil.disk_usage(DEST).free > extra+512*1024**2, 'Insufficient NAS space for recovery growth')
+    new_bytes = record['bytes']+extra
+    # Validate the prospective geometry before making any changes.
+    c.configure_layout(new_bytes)
+    print('Growing recovery container by %.2f GiB' % (extra/1024**3), flush=True)
+    import struct
+    with IMAGE.open('r+b', buffering=0) as stream:
+        prefix = bytearray(stream.read(512))
+        require(struct.unpack_from('<II', prefix, 470) == (1050624, (record['bytes']-1050624*512)//512),
+                'Unexpected recovery partition before growth')
+        stream.truncate(new_bytes)
+        struct.pack_into('<II', prefix, 470, *c.USB_PARTS[1])
+        stream.seek(0)
+        stream.write(prefix)
+        os.fsync(stream.fileno())
+    record['bytes'] = new_bytes
+    save_state(record, owner)
+    start, sectors = c.USB_PARTS[1]
+    loop = b.run('losetup', '--find', '--show', '--offset', start*512, '--sizelimit', sectors*512, IMAGE)
+    try:
+        require(b.run('losetup', '-n', '-O', 'BACK-FILE', loop) == str(IMAGE), 'Wrong growth loop')
+        b.command('resize2fs', loop)
+        b.command('e2fsck', '-f', '-n', loop)
+    finally:
+        b.cleanup_image(IMAGE, [loop], [])
+
+
 def run(rolling):
     # The NAS automount is resolved by readiness() before this namespace fork.
     rolling.c.private()
     with Path('/run/lock/chromapad-rolling-backup.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         plan, record = readiness(rolling)
+        verify_contents = needs_content_check(record)
+        cursor = kernel_checkpoint(rolling)
         before = plan['previous']
+        source_used = shutil.disk_usage('/').used
         owner = Path(before['target']).stat()
         if record is None:
             with IMAGE.open('xb') as f:
@@ -173,43 +283,72 @@ def run(rolling):
             record = {'kind': 'chromapad-rolling-image', 'image': str(IMAGE),
                       'inode': IMAGE.stat().st_ino, 'bytes': rolling.c.USB_BYTES,
                       'initialized': False, 'geometry': rolling.metadata()}
-        record.update(state='UPDATING', started_utc=stamp(), error=None)
+        record.update(state='UPDATING', started_utc=stamp(), error=None,
+                      needs_source_checksum=verify_contents)
         save_state(record, owner)
         stage = Path(tempfile.mkdtemp(prefix='chromapad-rolling-', dir='/var/tmp'))
         (stage / 'reports').mkdir()
+        resumable = False
         try:
             m = {**record['geometry'], 'stage': str(stage),
+                 'verify_source_contents': verify_contents,
                  'build_id': 'debian-recovery-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}
             print('BACKUP_WORK=' + str(stage), flush=True)
             print('Updating one rolling Debian recovery image. Do not copy it until completion.', flush=True)
+            if verify_contents:
+                print('Full source content checksums required for initial capture or recovery after failure.', flush=True)
             try:
-                if not record['initialized']:
-                    rolling.initialize(IMAGE, m)
-                    record['initialized'] = True
-                    save_state(record, owner)
-                else:
-                    rolling.check_filesystems(IMAGE, stage, repair=True)
-                rolling.capture(IMAGE, stage, m, printers.stopped_printers)
-                rolling.b.phase(stage, 'Building and checking the recovery boot environment')
-                result = rolling.finish(IMAGE, stage, m)
+                with rolling.timed(stage, 'backup_work_total'):
+                    if not record['initialized']:
+                        with rolling.timed(stage, 'image_initialization'):
+                            rolling.initialize(IMAGE, m)
+                        record['initialized'] = True
+                        save_state(record, owner)
+                    else:
+                        with rolling.timed(stage, 'outer_filesystem_checks'):
+                            rolling.check_filesystems(IMAGE, stage, repair=True)
+                        with rolling.timed(stage, 'capacity_check_and_growth'):
+                            ensure_capacity(rolling, stage, record, owner, source_used)
+                    # Formatting and resizing are finished; only file copies follow.
+                    resumable = True
+                    with rolling.timed(stage, 'capture_total'):
+                        rolling.capture(IMAGE, stage, m, printers.stopped_printers)
+                    check_kernel_storage(rolling, stage, cursor)
+                    rolling.b.phase(stage, 'Building and checking the recovery boot environment')
+                    with rolling.timed(stage, 'finish_total'):
+                        result = rolling.finish(IMAGE, stage, m)
+                    check_kernel_storage(rolling, stage, cursor)
             finally:
                 cleanup_stage(rolling, stage, owner)
             # In-place modification necessarily changes the previous target's
             # size/mtime identity. Require the link and inode to stay the same.
             now = anchor_identity(DEST)
             if before['target'] == str(IMAGE):
-                require(all(now[k] == before[k] for k in ('link', 'target', 'device', 'inode', 'bytes')),
+                expected = {**before, 'bytes': record['bytes']}
+                require(all(now[k] == expected[k] for k in ('link', 'target', 'device', 'inode', 'bytes')),
                         'Current image identity changed during update')
                 before = now
             activate(before, IMAGE)
-            record.update(state='READY', completed_utc=stamp(), result=result)
+            record.update(state='READY', completed_utc=stamp(), result=result, source_used_bytes=source_used,
+                          needs_source_checksum=False)
+            if verify_contents:
+                record['last_source_checksum_utc'] = stamp()
+                if isinstance(record.get('integrity_incident'), dict):
+                    record['integrity_incident'].update(
+                        next_backup_requires_content_checksums=False,
+                        checksum_recaptured_utc=record['last_source_checksum_utc'],
+                        resolved_by_build_id=result['build_id'])
             save_state(record, owner)
             print(json.dumps(result, indent=2), flush=True)
             print('BACKUP_COMPLETE_PRINTERS_RESTORED', flush=True)
         except BaseException as exc:
-            record.update(state='FAILED', failed_utc=stamp(), error=str(exc))
+            clean = resumable and cancelled_cleanly(rolling, cursor, exc)
+            # A cancel cannot discharge a content check that was already owed.
+            record.update(state='CANCELLED' if clean else 'FAILED', failed_utc=stamp(), error=str(exc),
+                          needs_source_checksum=verify_contents or not clean)
             save_state(record, owner)
-            print('Backup failed. The rolling image is not ready to use: ' + str(exc), flush=True)
+            print(('Backup cancelled' if clean else 'Backup failed')
+                  + '. The rolling image is not ready to use: ' + str(exc), flush=True)
             raise
 
 

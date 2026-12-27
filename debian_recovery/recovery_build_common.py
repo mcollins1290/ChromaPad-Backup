@@ -6,12 +6,26 @@ import chromapad_debian_backup as b
 LOCAL=Path(__file__).resolve().parent
 BASE=Path('/media/raid1/coprint_2_debian')
 TOOLS=Path(os.environ.get('CHROMAPAD_BUILD_TOOLS','/var/tmp/chromapad-build-tools-6l5r2nhw/extracted'))
-USB_PARTS=[(2048,1048576),(1050624,25165824)]
-USB_BYTES=(1050624+25165824)*512
+LEGACY_USB_PARTS=[(2048,1048576),(1050624,25165824)]
+USB_PARTS=[(2048,1048576),(1050624,50331648)]
+USB_BYTES=sum(USB_PARTS[1])*512
+
+def configure_layout(image_bytes):
+    """Select an owned image's capacity without relaxing its fixed boot layout."""
+    global USB_PARTS,USB_BYTES
+    root_bytes=image_bytes-1050624*512
+    b.require(type(image_bytes) is int and 1024**3<=root_bytes<=128*1024**3
+              and root_bytes%(512*1024**2)==0,'Unsupported recovery image capacity')
+    USB_PARTS=[(2048,1048576),(1050624,root_bytes//512)]
+    USB_BYTES=image_bytes
+
 NATIVE=platform.machine() in ('aarch64','arm64')
 
+class Interrupted(RuntimeError):
+    """A requested stop, as distinct from a failed operation."""
+
 def install_signal_handlers():
-    def interrupted(signum,frame):raise RuntimeError('Build interrupted by signal '+str(signum))
+    def interrupted(signum,frame):raise Interrupted('Build interrupted by signal '+str(signum))
     for number in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):signal.signal(number,interrupted)
 
 def private():
